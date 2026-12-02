@@ -138,13 +138,26 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Setup Zig & cargo-zigbuild (Linux)
+        if: runner.os == 'Linux'
+        uses: mlugg/setup-zig@v2
+
+      - name: Install cargo-zigbuild (Linux)
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@cargo-zigbuild
+
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
 
       # -p axiom: target only the production binary crate, avoiding non-target tests/benchmarks during cross-compilation.
+      - name: Build release binary (Linux glibc 2.28)
+        if: runner.os == 'Linux'
+        run: cargo zigbuild --release -p axiom --target ${{ matrix.target }}.2.28
+
       - name: Build release binary
+        if: runner.os != 'Linux'
         run: cargo build --release -p axiom --target ${{ matrix.target }}
 
       # One packaging step for every OS (Git Bash is available on Windows runners).
