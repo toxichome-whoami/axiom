@@ -825,10 +825,7 @@ mod tests {
         assert!(can_delete_user3, "Standard operator must be deletable");
 
         fn target2_id_deletable(id: i64, min_id: i64, is_super: bool) -> bool {
-            if id == 1 || min_id == id || is_super {
-                return false;
-            }
-            true
+            !(id == 1 || min_id == id || is_super)
         }
     }
 
