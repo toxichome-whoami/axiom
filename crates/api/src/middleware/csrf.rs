@@ -100,28 +100,50 @@ pub async fn csrf_middleware(req: Request<Body>, next: Next) -> Result<Response,
         .get(header::REFERER)
         .and_then(|h| h.to_str().ok())
     {
-        if let Ok(uri) = referer.parse::<Uri>() {
-            let referer_host = uri.authority().map(|a| a.as_str()).unwrap_or("");
-            let referer_origin =
-                format!("{}://{}", uri.scheme_str().unwrap_or("http"), referer_host);
-            if !referer_host.is_empty()
-                && !is_origin_allowed(&referer_origin, host, &config.server.cors_origins)
-            {
-                tracing::warn!(
-                    referer = referer,
-                    host = host,
-                    "CSRF violation blocked: Referer header origin does not match host or allowed origins"
-                );
-                return Err(AxiomError::new(
-                    "CSRF_REFERER_MISMATCH",
-                    "Referer origin does not match server host or authorized origins",
-                    StatusCode::FORBIDDEN,
-                ));
-            }
+        let Ok(uri) = referer.parse::<Uri>() else {
+            return Err(AxiomError::new(
+                "CSRF_REFERER_MISMATCH",
+                "Invalid Referer header on cookie-authenticated mutating request",
+                StatusCode::FORBIDDEN,
+            ));
+        };
+        let referer_host = uri.authority().map(|a| a.as_str()).unwrap_or("");
+        let referer_origin =
+            format!("{}://{}", uri.scheme_str().unwrap_or("http"), referer_host);
+        if referer_host.is_empty()
+            || !is_origin_allowed(&referer_origin, host, &config.server.cors_origins)
+        {
+            tracing::warn!(
+                referer = referer,
+                host = host,
+                "CSRF violation blocked: Referer header origin does not match host or allowed origins"
+            );
+            return Err(AxiomError::new(
+                "CSRF_REFERER_MISMATCH",
+                "Referer origin does not match server host or authorized origins",
+                StatusCode::FORBIDDEN,
+            ));
         }
     }
 
     Ok(next.run(req).await)
+}
+
+/// Extracts `(hostname, optional_port)` from an authority string, rejecting userinfo (`@`) or invalid ports.
+fn parse_authority_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if let Some(colon_idx) = authority.rfind(':') {
+        let hostname = &authority[..colon_idx];
+        let port = &authority[colon_idx + 1..];
+        if hostname.is_empty() || port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some((hostname, Some(port)))
+    } else {
+        Some((authority, None))
+    }
 }
 
 /// Helper to check if an origin matches the host or configured CORS origins.
@@ -129,20 +151,26 @@ fn is_origin_allowed(origin: &str, host: &str, configured_cors: &[String]) -> bo
     let clean_origin = origin.trim_end_matches('/');
 
     // 1. Direct host match (http://host or https://host)
-    if let Some(origin_host) = clean_origin
+    if let Some(origin_authority) = clean_origin
         .strip_prefix("http://")
         .or_else(|| clean_origin.strip_prefix("https://"))
     {
-        if !host.is_empty()
-            && (origin_host == host || origin_host.starts_with(&format!("{}:", host)))
-        {
-            return true;
-        }
-        // Local loopback equivalence (localhost == 127.0.0.1)
-        if (origin_host.starts_with("localhost") || origin_host.starts_with("127.0.0.1"))
-            && (host.starts_with("localhost") || host.starts_with("127.0.0.1"))
-        {
-            return true;
+        if let (Some((origin_name, origin_port)), Some((host_name, host_port))) = (
+            parse_authority_host_port(origin_authority),
+            parse_authority_host_port(host),
+        ) {
+            // Exact host match (if Host has a port, Origin port must match; if Host omits port, any valid port matches)
+            if origin_name.eq_ignore_ascii_case(host_name)
+                && (host_port.is_none() || origin_port == host_port)
+            {
+                return true;
+            }
+            // Exact local loopback equivalence (localhost == 127.0.0.1, never prefix-matched)
+            let is_loopback =
+                |name: &str| name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1";
+            if is_loopback(origin_name) && is_loopback(host_name) {
+                return true;
+            }
         }
     }
 
@@ -159,4 +187,34 @@ fn is_origin_allowed(origin: &str, host: &str, configured_cors: &[String]) -> bo
         || clean_origin == "http://127.0.0.1:5173"
         || clean_origin == "http://localhost:3000"
         || clean_origin == "http://127.0.0.1:3000"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_origin_allowed_rejects_prefix_and_userinfo_spoofing() {
+        // Legitimate same-host and loopback cases
+        assert!(is_origin_allowed("https://api.example.com", "api.example.com", &[]));
+        assert!(is_origin_allowed("https://api.example.com:8443", "api.example.com", &[]));
+        assert!(is_origin_allowed("http://127.0.0.1:4500", "localhost:4500", &[]));
+        assert!(is_origin_allowed("http://localhost:4500", "127.0.0.1:4500", &[]));
+
+        // Spoofed subdomains / prefix collisions must be rejected
+        assert!(!is_origin_allowed("http://localhost.attacker.com", "localhost:4500", &[]));
+        assert!(!is_origin_allowed("http://127.0.0.1.nip.io", "127.0.0.1:4500", &[]));
+        assert!(!is_origin_allowed("https://api.example.com.attacker.com", "api.example.com", &[]));
+
+        // Userinfo (@) spoofing must be rejected
+        assert!(!is_origin_allowed("http://localhost:80@attacker.com", "localhost:4500", &[]));
+        assert!(!is_origin_allowed("https://api.example.com:80@attacker.com", "api.example.com", &[]));
+
+        // Wildcard CORS must not bypass cookie CSRF check
+        assert!(!is_origin_allowed(
+            "https://evil.com",
+            "api.example.com",
+            &["*".to_string()]
+        ));
+    }
 }

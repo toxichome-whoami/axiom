@@ -201,6 +201,17 @@ export const TableToolbar = React.memo(function TableToolbar({
   const sortPopoverRef = useRef<HTMLDivElement>(null);
   const pageSizePopoverRef = useRef<HTMLDivElement>(null);
 
+  const closeAllPopovers = (
+    except?: "insert" | "export" | "copySql" | "filter" | "sort" | "pageSize",
+  ) => {
+    if (except !== "insert") setIsInsertDropdownOpen(false);
+    if (except !== "export") setIsExportDropdownOpen(false);
+    if (except !== "copySql") setIsCopySqlOpen(false);
+    if (except !== "filter") setShowFilterPopover(false);
+    if (except !== "sort") setShowSortPopover(false);
+    if (except !== "pageSize") setShowPageSizePopover(false);
+  };
+
   useEffect(() => {
     const handleOutside = (e: MouseEvent) => {
       const target = e.target as Node;
@@ -235,26 +246,34 @@ export const TableToolbar = React.memo(function TableToolbar({
         setShowPageSizePopover(false);
       }
     };
-    const handleClose = () => {
-      setIsInsertDropdownOpen(false);
-      setIsExportDropdownOpen(false);
-      setIsCopySqlOpen(false);
-      setShowFilterPopover(false);
-      setShowSortPopover(false);
-      setShowPageSizePopover(false);
+    const handleScroll = (e: Event) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        (filterPopoverRef.current?.contains(target) ||
+          sortPopoverRef.current?.contains(target) ||
+          insertDropdownRef.current?.contains(target) ||
+          exportDropdownRef.current?.contains(target) ||
+          copySqlRef.current?.contains(target) ||
+          pageSizePopoverRef.current?.contains(target))
+      ) {
+        return;
+      }
+      closeAllPopovers();
     };
+    const handleResize = () => closeAllPopovers();
     document.addEventListener("mousedown", handleOutside);
-    window.addEventListener("resize", handleClose);
-    window.addEventListener("scroll", handleClose, true);
+    window.addEventListener("resize", handleResize);
+    window.addEventListener("scroll", handleScroll, true);
     return () => {
       document.removeEventListener("mousedown", handleOutside);
-      window.removeEventListener("resize", handleClose);
-      window.removeEventListener("scroll", handleClose, true);
+      window.removeEventListener("resize", handleResize);
+      window.removeEventListener("scroll", handleScroll, true);
     };
   }, []);
 
   return (
-    <div className="h-[54px] shrink-0 px-3 sm:px-4 border-b border-[#222222] bg-[#0c0c0c] flex items-center justify-between gap-2 sm:gap-3 select-none font-sans relative z-20 overflow-x-auto scrollbar-none whitespace-nowrap">
+    <div className="h-[54px] shrink-0 px-3 sm:px-4 border-b border-[#222222] bg-[#0c0c0c] flex items-center justify-between gap-2 sm:gap-3 select-none font-sans relative overflow-x-auto scrollbar-none whitespace-nowrap">
       {/* Action Tools & View Mode Switcher (placed on the left) */}
       <div className="flex items-center gap-2 shrink-0">
         {/* View Mode Switcher Pills */}
@@ -389,7 +408,10 @@ export const TableToolbar = React.memo(function TableToolbar({
               </button>
               <button
                 type="button"
-                onClick={() => setIsInsertDropdownOpen(!isInsertDropdownOpen)}
+                onClick={() => {
+                  closeAllPopovers("insert");
+                  setIsInsertDropdownOpen(!isInsertDropdownOpen);
+                }}
                 disabled={!selectedTable || (!canInsert && !canDdl)}
                 title="More insert options"
                 aria-label="More insert options"
@@ -447,7 +469,10 @@ export const TableToolbar = React.memo(function TableToolbar({
             {/* Filter Popover */}
             <div className="relative" ref={filterPopoverRef}>
               <button
-                onClick={() => setShowFilterPopover(!showFilterPopover)}
+                onClick={() => {
+                  closeAllPopovers("filter");
+                  setShowFilterPopover(!showFilterPopover);
+                }}
                 disabled={!selectedTable}
                 className={`flex items-center gap-1.5 h-8 px-2.5 rounded-[6px] border text-[13px] font-medium transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
                   activeFilter
@@ -562,7 +587,10 @@ export const TableToolbar = React.memo(function TableToolbar({
             {/* Sort Popover */}
             <div className="relative" ref={sortPopoverRef}>
               <button
-                onClick={() => setShowSortPopover(!showSortPopover)}
+                onClick={() => {
+                  closeAllPopovers("sort");
+                  setShowSortPopover(!showSortPopover);
+                }}
                 disabled={!selectedTable}
                 className={`flex items-center gap-1.5 h-8 px-2.5 rounded-[6px] border text-[13px] font-medium transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
                   activeSort
@@ -702,9 +730,10 @@ export const TableToolbar = React.memo(function TableToolbar({
                   <div className="relative" ref={exportDropdownRef}>
                     <button
                       type="button"
-                      onClick={() =>
-                        setIsExportDropdownOpen(!isExportDropdownOpen)
-                      }
+                      onClick={() => {
+                        closeAllPopovers("export");
+                        setIsExportDropdownOpen(!isExportDropdownOpen);
+                      }}
                       className="flex items-center gap-1.5 h-8 px-2.5 rounded-[6px] bg-[#141414] hover:bg-[#1a1a1a] border border-[#242424] hover:border-[#383838] text-[#cccccc] hover:text-white text-[13px] font-medium transition-colors cursor-pointer"
                     >
                       <span>Export</span>
@@ -793,7 +822,10 @@ export const TableToolbar = React.memo(function TableToolbar({
           <div className="relative" ref={copySqlRef}>
             <button
               type="button"
-              onClick={() => setIsCopySqlOpen(!isCopySqlOpen)}
+              onClick={() => {
+                closeAllPopovers("copySql");
+                setIsCopySqlOpen(!isCopySqlOpen);
+              }}
               className="flex items-center gap-2 h-9 px-3 rounded-[7px] bg-[#141414] hover:bg-[#1a1a1a] border border-[#262626] hover:border-[#3a3a3a] text-[13px] font-medium text-white transition-colors cursor-pointer"
             >
               {copiedKey === "schema_sql" ? (
@@ -986,7 +1018,10 @@ export const TableToolbar = React.memo(function TableToolbar({
           <div className="relative" ref={pageSizePopoverRef}>
             <button
               type="button"
-              onClick={() => setShowPageSizePopover(!showPageSizePopover)}
+              onClick={() => {
+                closeAllPopovers("pageSize");
+                setShowPageSizePopover(!showPageSizePopover);
+              }}
               className="flex items-center gap-1.5 h-8 px-2.5 rounded-[6px] bg-[#141414] border border-[#262626] text-[#cccccc] hover:text-white hover:border-[#383838] text-[13px] font-medium transition-colors cursor-pointer"
               title="Page size"
             >
@@ -1070,8 +1105,10 @@ export const TableToolbar = React.memo(function TableToolbar({
                     onJumpToPage(1);
                     setPageInputVal("1");
                   }
+                  e.currentTarget.blur();
                 } else if (e.key === "Escape") {
                   setPageInputVal(String(currentPage));
+                  e.currentTarget.blur();
                 }
               }}
               onBlur={() => {
@@ -1083,8 +1120,10 @@ export const TableToolbar = React.memo(function TableToolbar({
                       setPageInputVal("1");
                     }
                   }
-                } else {
+                } else if (currentPage !== 1) {
                   onJumpToPage(1);
+                  setPageInputVal("1");
+                } else {
                   setPageInputVal("1");
                 }
               }}

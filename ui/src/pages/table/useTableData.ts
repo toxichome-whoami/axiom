@@ -77,8 +77,30 @@ export function useTableData({
   const [rowsError, setRowsError] = useState<string | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
   const [cursorHistory, setCursorHistory] = useState<(string | null)[]>([]);
+  const [currentPage, setCurrentPage] = useState<number>(1);
   const [hasNextPage, setHasNextPage] = useState(false);
-  const [pageSize, setPageSize] = useState(50);
+  const [pageSize, setPageSize] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem("axiom_table_page_size");
+      if (saved) {
+        const parsed = parseInt(saved, 10);
+        if ([25, 50, 100, 250, 500].includes(parsed)) {
+          return parsed;
+        }
+      }
+    } catch {
+      // Ignore localStorage errors
+    }
+    return 50;
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("axiom_table_page_size", String(pageSize));
+    } catch {
+      // Ignore localStorage errors
+    }
+  }, [pageSize]);
 
   // Filter & Sort State
   const [filterCol, setFilterCol] = useState("");
@@ -379,9 +401,11 @@ export function useTableData({
   const loadTableData = useCallback(
     async (options?: {
       targetCursor?: string | null;
+      targetPage?: number;
       reloadSchema?: boolean;
     }) => {
       const targetCursor = options?.targetCursor;
+      const targetPage = options?.targetPage;
 
       if (!selectedDb || !selectedTable) {
         setColumns([]);
@@ -491,6 +515,10 @@ export function useTableData({
 
         const rowsRes = await api.getTableRows(selectedDb, selectedTable, {
           cursor: targetCursor || undefined,
+          page:
+            !targetCursor && targetPage && targetPage > 1
+              ? targetPage
+              : undefined,
           limit: pageSize,
           sort: activeSort?.col,
           order: activeSort?.order,
@@ -499,8 +527,34 @@ export function useTableData({
 
         if (activeTargetKeyRef.current !== currentKey) return;
 
-        const rowsData = rowsRes.rows || [];
-        const pagination = rowsRes.pagination;
+        let rowsData = rowsRes.rows || [];
+        let pagination = rowsRes.pagination;
+
+        // If jumped to a page beyond available rows, fall back to page 1
+        if (
+          rowsData.length === 0 &&
+          !targetCursor &&
+          targetPage &&
+          targetPage > 1
+        ) {
+          const fallbackRes = await api.getTableRows(
+            selectedDb,
+            selectedTable,
+            {
+              limit: pageSize,
+              sort: activeSort?.col,
+              order: activeSort?.order,
+              filter: filterParam,
+            },
+          );
+          if (activeTargetKeyRef.current !== currentKey) return;
+          rowsData = fallbackRes.rows || [];
+          pagination = fallbackRes.pagination;
+          setCurrentPage(1);
+          setCursorHistory([]);
+        } else if (targetPage !== undefined) {
+          setCurrentPage(targetPage);
+        }
 
         setRows(rowsData);
         setHasNextPage(!!pagination?.has_more);
@@ -558,7 +612,8 @@ export function useTableData({
       }
       setCursor(null);
       setCursorHistory([]);
-      loadTableData({ reloadSchema: false });
+      setCurrentPage(1);
+      loadTableData({ targetPage: 1, reloadSchema: false });
     }
   }, [selectedDb, selectedTable, viewMode, loadedDb, tables]);
 
@@ -573,7 +628,8 @@ export function useTableData({
     ) {
       setCursor(null);
       setCursorHistory([]);
-      loadTableData({ reloadSchema: false });
+      setCurrentPage(1);
+      loadTableData({ targetPage: 1, reloadSchema: false });
     }
   }, [pageSize, activeFilter, activeSort]);
 
@@ -666,6 +722,8 @@ export function useTableData({
     setCursor,
     cursorHistory,
     setCursorHistory,
+    currentPage,
+    setCurrentPage,
     hasNextPage,
     pageSize,
     setPageSize,

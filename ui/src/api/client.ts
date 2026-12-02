@@ -1050,6 +1050,7 @@ export const api = {
     table: string,
     params?: {
       cursor?: string;
+      page?: number;
       limit?: number;
       sort?: string;
       order?: "asc" | "desc";
@@ -1058,6 +1059,7 @@ export const api = {
   ) => {
     const qs = new URLSearchParams();
     if (params?.cursor) qs.set("cursor", params.cursor);
+    if (params?.page && params.page > 1) qs.set("page", String(params.page));
     if (params?.limit) qs.set("limit", String(params.limit));
     if (params?.sort) qs.set("sort", params.sort);
     if (params?.order) qs.set("order", params.order);

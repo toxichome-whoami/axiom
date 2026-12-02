@@ -33,6 +33,28 @@ const STREAM_CHUNK_BUFFER_SIZE: usize = 64 * 1024;
 /// Delivers sub-10ms initial playback start and steady progressive buffer headroom without memory bloat.
 const MEDIA_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Returns true if a Content-Type represents active/executable web content that must never be rendered inline.
+fn is_dangerous_content_type(content_type: &str) -> bool {
+    let ct = content_type.to_ascii_lowercase();
+    ct.contains("html")
+        || ct.contains("xml")
+        || ct.contains("svg")
+        || ct.contains("javascript")
+        || ct.contains("ecmascript")
+        || ct.contains("json")
+        || ct.contains("x-sh")
+        || ct.contains("x-executable")
+}
+
+/// Returns true only for safe non-SVG image, video, and audio media types.
+fn is_safe_web_media_type(content_type: &str) -> bool {
+    if is_dangerous_content_type(content_type) {
+        return false;
+    }
+    let ct = content_type.to_ascii_lowercase();
+    ct.starts_with("video/") || ct.starts_with("audio/") || ct.starts_with("image/")
+}
+
 /// Converts internal `BlobError` into an appropriate public `AxiomError` HTTP response.
 fn map_blob_error(err: BlobError) -> AxiomError {
     match err {
@@ -343,18 +365,8 @@ pub async fn get_blob_handler(
 
     // SECURITY (SEC-3.2 / XSS): Active or executable file formats (HTML, SVG, XML, scripts)
     // MUST NEVER be rendered inline in the browser origin to prevent stored XSS attacks.
-    let is_dangerous_type = meta.content_type.contains("html")
-        || meta.content_type.contains("xml")
-        || meta.content_type.contains("svg")
-        || meta.content_type.contains("javascript")
-        || meta.content_type.contains("json")
-        || meta.content_type.contains("x-sh")
-        || meta.content_type.contains("x-executable");
-
-    let is_safe_media = !is_dangerous_type
-        && (meta.content_type.starts_with("video/")
-            || meta.content_type.starts_with("audio/")
-            || (meta.content_type.starts_with("image/") && !meta.content_type.contains("svg")));
+    let is_dangerous_type = is_dangerous_content_type(&meta.content_type);
+    let is_safe_media = is_safe_web_media_type(&meta.content_type);
 
     let is_media = is_safe_media || (is_inline && !is_dangerous_type);
 
@@ -2735,10 +2747,7 @@ pub async fn get_public_blob_handler(
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
         .collect();
 
-    let is_web_media = (meta.content_type.starts_with("image/")
-        && !meta.content_type.contains("svg"))
-        || meta.content_type.starts_with("video/")
-        || meta.content_type.starts_with("audio/");
+    let is_web_media = is_safe_web_media_type(&meta.content_type);
 
     let disposition = if is_web_media {
         format!("inline; filename=\"{}\"", safe_filename)
@@ -2982,10 +2991,7 @@ pub async fn head_public_blob_handler(
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
         .collect();
 
-    let is_web_media = (meta.content_type.starts_with("image/")
-        && !meta.content_type.contains("svg"))
-        || meta.content_type.starts_with("video/")
-        || meta.content_type.starts_with("audio/");
+    let is_web_media = is_safe_web_media_type(&meta.content_type);
 
     let disposition = if is_web_media {
         format!("inline; filename=\"{}\"", safe_filename)
@@ -3197,5 +3203,18 @@ mod tests {
         };
         let end = start.saturating_add(chunk_limit).saturating_sub(1);
         assert_eq!(end, 256 * 1024 * 1024 - 1);
+    }
+
+    #[test]
+    fn test_dangerous_content_type_case_insensitive_blocking() {
+        assert!(is_dangerous_content_type("text/HTML"));
+        assert!(is_dangerous_content_type("image/SVG+xml"));
+        assert!(is_dangerous_content_type("Application/XHTML+XML"));
+        assert!(is_dangerous_content_type("application/JavaScript"));
+        assert!(!is_safe_web_media_type("image/SVG+xml"));
+        assert!(!is_safe_web_media_type("Image/svg+xml"));
+        assert!(!is_safe_web_media_type("text/HTML"));
+        assert!(is_safe_web_media_type("Image/PNG"));
+        assert!(is_safe_web_media_type("Video/MP4"));
     }
 }

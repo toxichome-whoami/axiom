@@ -165,6 +165,8 @@ export function TableEditor() {
     setCursor,
     cursorHistory,
     setCursorHistory,
+    currentPage,
+    setCurrentPage,
     hasNextPage,
     pageSize,
     setPageSize,
@@ -981,60 +983,97 @@ export function TableEditor() {
             setPageSize(sz);
             setCursor(null);
             setCursorHistory([]);
+            setCurrentPage(1);
           }}
-          currentPage={cursorHistory.length + 1}
+          currentPage={currentPage}
           onJumpToPage={(targetPage) => {
-            const currentPageNum = cursorHistory.length + 1;
+            if (targetPage < 1) return false;
             if (targetPage === 1) {
-              if (currentPageNum !== 1) {
+              if (currentPage !== 1) {
                 setCursor(null);
                 setCursorHistory([]);
-                loadTableData({ targetCursor: null, reloadSchema: false });
+                loadTableData({
+                  targetCursor: null,
+                  targetPage: 1,
+                  reloadSchema: false,
+                });
               }
               return true;
             }
-            if (targetPage === currentPageNum) {
+            if (targetPage === currentPage) {
               return true;
             }
-            if (targetPage < currentPageNum && targetPage >= 1) {
-              const targetIndex = targetPage - 1;
-              const newHistory = cursorHistory.slice(0, targetIndex);
+            if (targetPage === currentPage + 1 && hasNextPage && cursor) {
+              const nextHistory = [...cursorHistory];
+              nextHistory[currentPage - 1] = cursor;
+              setCursorHistory(nextHistory);
+              loadTableData({
+                targetCursor: cursor,
+                targetPage,
+                reloadSchema: false,
+              });
+              return true;
+            }
+            if (
+              targetPage < currentPage &&
+              cursorHistory.length >= targetPage - 1
+            ) {
+              const newHistory = cursorHistory.slice(0, targetPage - 1);
               const targetCursor = newHistory[newHistory.length - 1] || null;
               setCursorHistory(newHistory);
-              loadTableData({ targetCursor, reloadSchema: false });
-              return true;
-            }
-            if (targetPage === currentPageNum + 1 && hasNextPage && cursor) {
-              setCursorHistory([...cursorHistory, cursor]);
-              loadTableData({ targetCursor: cursor, reloadSchema: false });
+              loadTableData({
+                targetCursor,
+                targetPage,
+                reloadSchema: false,
+              });
               return true;
             }
 
-            // Target page does not exist (e.g. user typed 100 and table does not have this page)
-            // Reset back to page 1
-            if (currentPageNum !== 1) {
-              setCursor(null);
-              setCursorHistory([]);
-              loadTableData({ targetCursor: null, reloadSchema: false });
-            }
-            return false;
+            // Arbitrary page jump via backend OFFSET
+            setCursor(null);
+            setCursorHistory([]);
+            loadTableData({ targetPage, reloadSchema: false });
+            return true;
           }}
           onPrevPage={() => {
-            if (cursorHistory.length > 0) {
-              const newHistory = [...cursorHistory];
-              newHistory.pop();
+            if (currentPage <= 1) return;
+            const prevPage = currentPage - 1;
+            if (prevPage === 1) {
+              setCursor(null);
+              setCursorHistory([]);
+              loadTableData({
+                targetCursor: null,
+                targetPage: 1,
+                reloadSchema: false,
+              });
+              return;
+            }
+            if (cursorHistory.length >= prevPage - 1) {
+              const newHistory = cursorHistory.slice(0, prevPage - 1);
               const prevCursor = newHistory[newHistory.length - 1] || null;
               setCursorHistory(newHistory);
-              loadTableData({ targetCursor: prevCursor, reloadSchema: false });
+              loadTableData({
+                targetCursor: prevCursor,
+                targetPage: prevPage,
+                reloadSchema: false,
+              });
+            } else {
+              loadTableData({ targetPage: prevPage, reloadSchema: false });
             }
           }}
           onNextPage={() => {
             if (hasNextPage && cursor) {
-              setCursorHistory([...cursorHistory, cursor]);
-              loadTableData({ targetCursor: cursor, reloadSchema: false });
+              const nextHistory = [...cursorHistory];
+              nextHistory[currentPage - 1] = cursor;
+              setCursorHistory(nextHistory);
+              loadTableData({
+                targetCursor: cursor,
+                targetPage: currentPage + 1,
+                reloadSchema: false,
+              });
             }
           }}
-          hasPrevPage={cursorHistory.length > 0}
+          hasPrevPage={currentPage > 1}
           hasNextPage={hasNextPage}
           onReload={() => loadTableData({ reloadSchema: true })}
           isRowsLoading={isRowsLoading}

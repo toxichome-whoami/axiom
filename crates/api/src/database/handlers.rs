@@ -1709,6 +1709,11 @@ pub async fn fetch_rows(
 
     let quoted_table = crate::database::filter_builder::quote_ident_dialect(&table_name, dialect);
     let is_mssql = dialect == "mssql" || dialect == "sqlserver";
+    let offset = if params.cursor.is_none() && params.page > 1 {
+        (params.page.saturating_sub(1) as i64).saturating_mul(limit as i64)
+    } else {
+        0
+    };
     let sql = if is_mssql {
         let order = if order_by_sql.is_empty() {
             "ORDER BY (SELECT NULL)".to_string()
@@ -1716,13 +1721,25 @@ pub async fn fetch_rows(
             order_by_sql
         };
         format!(
-            "SELECT * FROM {} {} {} OFFSET 0 ROWS FETCH NEXT {} ROWS ONLY",
-            quoted_table, final_where, order, limit
+            "SELECT * FROM {} {} {} OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
+            quoted_table, final_where, order, offset, limit
         )
     } else if order_by_sql.is_empty() {
+        if offset > 0 {
+            format!(
+                "SELECT * FROM {} {} LIMIT {} OFFSET {}",
+                quoted_table, final_where, limit, offset
+            )
+        } else {
+            format!(
+                "SELECT * FROM {} {} LIMIT {}",
+                quoted_table, final_where, limit
+            )
+        }
+    } else if offset > 0 {
         format!(
-            "SELECT * FROM {} {} LIMIT {}",
-            quoted_table, final_where, limit
+            "SELECT * FROM {} {} {} LIMIT {} OFFSET {}",
+            quoted_table, final_where, order_by_sql, limit, offset
         )
     } else {
         format!(
