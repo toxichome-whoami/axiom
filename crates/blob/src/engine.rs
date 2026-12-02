@@ -206,26 +206,28 @@ impl BlobEngine {
             .as_secs() as i64;
         let is_inline = temp_path_opt.is_none();
 
-        if is_inline {
-            self.index.put_inline_payload(&hash, &inline_buffer)?;
-        } else {
-            let temp_path = temp_path_opt.unwrap();
-            let target_path = self.store.content_path(&hash)?;
-            if tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
-                let _ = tokio::fs::remove_file(&temp_path).await;
-            } else {
-                if let Some(parent) = target_path.parent() {
-                    tokio::fs::create_dir_all(parent).await?;
-                }
-                if let Err(e) = tokio::fs::rename(&temp_path, &target_path).await {
-                    if !tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
-                        let _ = tokio::fs::remove_file(&temp_path).await;
-                        return Err(BlobError::Io(format!(
-                            "Failed to commit streamed blob: {}",
-                            e
-                        )));
-                    }
+        match temp_path_opt {
+            None => {
+                self.index.put_inline_payload(&hash, &inline_buffer)?;
+            }
+            Some(temp_path) => {
+                let target_path = self.store.content_path(&hash)?;
+                if tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
                     let _ = tokio::fs::remove_file(&temp_path).await;
+                } else {
+                    if let Some(parent) = target_path.parent() {
+                        tokio::fs::create_dir_all(parent).await?;
+                    }
+                    if let Err(e) = tokio::fs::rename(&temp_path, &target_path).await {
+                        if !tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
+                            let _ = tokio::fs::remove_file(&temp_path).await;
+                            return Err(BlobError::Io(format!(
+                                "Failed to commit streamed blob: {}",
+                                e
+                            )));
+                        }
+                        let _ = tokio::fs::remove_file(&temp_path).await;
+                    }
                 }
             }
         }
