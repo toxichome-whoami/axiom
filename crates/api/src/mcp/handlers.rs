@@ -699,43 +699,20 @@ async fn exec_insert(
 
     let engine = DatabasePoolManager::get_engine(db).await;
     let dialect = engine.as_ref().map(|e| e.dialect()).unwrap_or("postgres");
+    let statements =
+        crate::database::handlers::build_batch_insert_statements(table, &rows_to_insert, dialect);
 
-    let first_row = &rows_to_insert[0];
-    let column_keys: Vec<&String> = first_row.keys().collect();
-    let quoted_cols: Vec<String> = column_keys
-        .iter()
-        .map(|k| filter_builder::quote_ident_dialect(k, dialect))
-        .collect();
-    let cols_str = quoted_cols.join(", ");
-
-    let mut all_params = Vec::new();
-    let mut values_strings = Vec::new();
-
-    for row in &rows_to_insert {
-        let mut row_placeholders = Vec::new();
-        for k in &column_keys {
-            let val = row.get(*k).unwrap_or(&Value::Null);
-            all_params.push(val.clone());
-            row_placeholders.push("?");
-        }
-        values_strings.push(format!("({})", row_placeholders.join(", ")));
+    let mut total_affected: u64 = 0;
+    for (sql, all_params) in statements {
+        let (result, _) = QueryExecutionPipeline::run_query(db, &sql, all_params, auth, &db_cfg)
+            .await
+            .map_err(|e| e.to_string())?;
+        total_affected = total_affected.saturating_add(result.affected_rows.unwrap_or(0));
     }
-
-    let quoted_table = filter_builder::quote_ident_dialect(table, dialect);
-    let sql = format!(
-        "INSERT INTO {} ({}) VALUES {}",
-        quoted_table,
-        cols_str,
-        values_strings.join(", ")
-    );
-
-    let (result, _) = QueryExecutionPipeline::run_query(db, &sql, all_params, auth, &db_cfg)
-        .await
-        .map_err(|e| e.to_string())?;
 
     Ok(json!({
         "success": true,
-        "affected_rows": result.affected_rows.unwrap_or(0),
+        "affected_rows": total_affected,
     }))
 }
 

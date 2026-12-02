@@ -598,6 +598,71 @@ fn invalidate_query_cache() {
     axiom_cache::CacheEngine::invalidate_prefix("qc:");
 }
 
+/// Groups rows by sorted column key sets and builds parameterized multi-row INSERT statements.
+/// Preserves SQL `DEFAULT` semantics for omitted columns and avoids silently dropping extra keys.
+pub(crate) fn build_batch_insert_statements(
+    table_name: &str,
+    rows: &[std::collections::HashMap<String, Value>],
+    dialect: &str,
+) -> Vec<(String, Vec<Value>)> {
+    let quoted_table = crate::database::filter_builder::quote_ident_dialect(table_name, dialect);
+    let mut group_keys: Vec<Vec<String>> = Vec::new();
+    let mut group_rows: Vec<Vec<&std::collections::HashMap<String, Value>>> = Vec::new();
+
+    for row in rows {
+        let mut sorted_keys: Vec<String> = row
+            .keys()
+            .filter(|k| !crate::database::filter_builder::sanitize_ident(k).is_empty())
+            .cloned()
+            .collect();
+        sorted_keys.sort();
+
+        if let Some(pos) = group_keys.iter().position(|g| g == &sorted_keys) {
+            group_rows[pos].push(row);
+        } else {
+            group_keys.push(sorted_keys);
+            group_rows.push(vec![row]);
+        }
+    }
+
+    let mut statements = Vec::with_capacity(group_keys.len());
+    for (keys, grp_rows) in group_keys.into_iter().zip(group_rows) {
+        if keys.is_empty() {
+            let default_sql = match dialect {
+                "mysql" => format!("INSERT INTO {} () VALUES ()", quoted_table),
+                _ => format!("INSERT INTO {} DEFAULT VALUES", quoted_table),
+            };
+            for _ in grp_rows {
+                statements.push((default_sql.clone(), Vec::new()));
+            }
+            continue;
+        }
+
+        let quoted_cols: Vec<String> = keys
+            .iter()
+            .map(|k| crate::database::filter_builder::quote_ident_dialect(k, dialect))
+            .collect();
+        let cols_str = quoted_cols.join(", ");
+        let placeholders_row = format!("({})", vec!["?"; keys.len()].join(", "));
+        let values_clause = vec![placeholders_row.as_str(); grp_rows.len()].join(", ");
+
+        let mut all_params = Vec::with_capacity(keys.len() * grp_rows.len());
+        for row in grp_rows {
+            for k in &keys {
+                all_params.push(row.get(k).cloned().unwrap_or(Value::Null));
+            }
+        }
+
+        let sql = format!(
+            "INSERT INTO {} ({}) VALUES {}",
+            quoted_table, cols_str, values_clause
+        );
+        statements.push((sql, all_params));
+    }
+
+    statements
+}
+
 fn parse_sql_with_dialect(
     dialect_name: &str,
     sql: &str,
@@ -1340,66 +1405,22 @@ pub async fn insert_rows(
     }
 
     let dialect = engine.as_ref().map(|e| e.dialect()).unwrap_or("postgres");
+    let statements = build_batch_insert_statements(&table_name, &rows_to_insert, dialect);
 
-    // Dynamically build a parameterized multi-insert query from the provided rows.
-    let first_row = &rows_to_insert[0];
-    let column_pairs: Vec<(&String, String)> = first_row
-        .keys()
-        .map(|k| {
-            (
-                k,
-                crate::database::filter_builder::quote_ident_dialect(k, dialect),
-            )
-        })
-        .collect();
-    let cols_str = column_pairs
-        .iter()
-        .map(|(_, col)| col.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let mut total_affected: u64 = 0;
+    for (sql, all_params) in statements {
+        let (result, _) =
+            QueryExecutionPipeline::run_query(&db_name, &sql, all_params, &auth, &db_cfg).await?;
+        total_affected = total_affected.saturating_add(result.affected_rows.unwrap_or(0));
+    }
 
-    let quoted_table = crate::database::filter_builder::quote_ident_dialect(&table_name, dialect);
-
-    let (sql, all_params) = if column_pairs.is_empty() || cols_str.is_empty() {
-        let sql = match dialect {
-            "mysql" => format!("INSERT INTO {} () VALUES ()", quoted_table),
-            _ => format!("INSERT INTO {} DEFAULT VALUES", quoted_table),
-        };
-        (sql, Vec::new())
-    } else {
-        let mut all_params = Vec::new();
-        let mut values_strings = Vec::new();
-
-        for row in &rows_to_insert {
-            let mut row_placeholders = Vec::new();
-            for (raw_k, _) in &column_pairs {
-                let val = row.get(*raw_k).unwrap_or(&Value::Null);
-                all_params.push(val.clone());
-                row_placeholders.push("?");
-            }
-            values_strings.push(format!("({})", row_placeholders.join(", ")));
-        }
-
-        let sql = format!(
-            "INSERT INTO {} ({}) VALUES {}",
-            quoted_table,
-            cols_str,
-            values_strings.join(", ")
-        );
-        (sql, all_params)
-    };
-
-    let (result, _) =
-        QueryExecutionPipeline::run_query(&db_name, &sql, all_params, &auth, &db_cfg).await?;
-
-    axiom_cache::CacheEngine::invalidate_prefix(&format!("qc:{}:", db_name));
-    axiom_cache::CacheEngine::invalidate_prefix("qc:");
+    invalidate_query_cache();
 
     Ok(axum::Json(serde_json::json!({
         "success": true,
-        "affected_rows": result.affected_rows,
+        "affected_rows": Some(total_affected),
         "data": {
-            "affected_rows": result.affected_rows
+            "affected_rows": Some(total_affected)
         },
         "error": serde_json::Value::Null
     })))
@@ -2890,5 +2911,31 @@ mod tests {
         } else {
             panic!("Expected query");
         }
+    }
+
+    #[test]
+    fn test_build_batch_insert_statements_heterogeneous_keys() {
+        use serde_json::json;
+        use std::collections::HashMap;
+
+        let r1 = HashMap::from([("name".to_string(), json!("alice"))]);
+        let r2 = HashMap::from([
+            ("name".to_string(), json!("bob")),
+            ("age".to_string(), json!(30)),
+        ]);
+        let r3 = HashMap::from([("name".to_string(), json!("carol"))]);
+
+        let stmts = super::build_batch_insert_statements("users", &[r1, r2, r3], "sqlite");
+        assert_eq!(stmts.len(), 2);
+        assert_eq!(
+            stmts[0].0,
+            "INSERT INTO \"users\" (\"name\") VALUES (?), (?)"
+        );
+        assert_eq!(stmts[0].1, vec![json!("alice"), json!("carol")]);
+        assert_eq!(
+            stmts[1].0,
+            "INSERT INTO \"users\" (\"age\", \"name\") VALUES (?, ?)"
+        );
+        assert_eq!(stmts[1].1, vec![json!(30), json!("bob")]);
     }
 }
