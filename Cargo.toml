@@ -56,7 +56,7 @@ urlencoding = "2.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender = "0.2"
-sqlx = { version = "0.7.4", features = ["runtime-tokio-rustls", "any", "postgres", "mysql", "json", "chrono", "rust_decimal", "bigdecimal"] }
+sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "any", "postgres", "mysql", "json", "chrono", "rust_decimal", "bigdecimal"] }
 rust_decimal = { version = "1.35", features = ["serde-float"] }
 async-trait = "0.1.80"
 futures = "0.3.30"
