@@ -108,8 +108,7 @@ pub async fn csrf_middleware(req: Request<Body>, next: Next) -> Result<Response,
             ));
         };
         let referer_host = uri.authority().map(|a| a.as_str()).unwrap_or("");
-        let referer_origin =
-            format!("{}://{}", uri.scheme_str().unwrap_or("http"), referer_host);
+        let referer_origin = format!("{}://{}", uri.scheme_str().unwrap_or("http"), referer_host);
         if referer_host.is_empty()
             || !is_origin_allowed(&referer_origin, host, &config.server.cors_origins)
         {
@@ -196,19 +195,55 @@ mod tests {
     #[test]
     fn test_is_origin_allowed_rejects_prefix_and_userinfo_spoofing() {
         // Legitimate same-host and loopback cases
-        assert!(is_origin_allowed("https://api.example.com", "api.example.com", &[]));
-        assert!(is_origin_allowed("https://api.example.com:8443", "api.example.com", &[]));
-        assert!(is_origin_allowed("http://127.0.0.1:4500", "localhost:4500", &[]));
-        assert!(is_origin_allowed("http://localhost:4500", "127.0.0.1:4500", &[]));
+        assert!(is_origin_allowed(
+            "https://api.example.com",
+            "api.example.com",
+            &[]
+        ));
+        assert!(is_origin_allowed(
+            "https://api.example.com:8443",
+            "api.example.com",
+            &[]
+        ));
+        assert!(is_origin_allowed(
+            "http://127.0.0.1:4500",
+            "localhost:4500",
+            &[]
+        ));
+        assert!(is_origin_allowed(
+            "http://localhost:4500",
+            "127.0.0.1:4500",
+            &[]
+        ));
 
         // Spoofed subdomains / prefix collisions must be rejected
-        assert!(!is_origin_allowed("http://localhost.attacker.com", "localhost:4500", &[]));
-        assert!(!is_origin_allowed("http://127.0.0.1.nip.io", "127.0.0.1:4500", &[]));
-        assert!(!is_origin_allowed("https://api.example.com.attacker.com", "api.example.com", &[]));
+        assert!(!is_origin_allowed(
+            "http://localhost.attacker.com",
+            "localhost:4500",
+            &[]
+        ));
+        assert!(!is_origin_allowed(
+            "http://127.0.0.1.nip.io",
+            "127.0.0.1:4500",
+            &[]
+        ));
+        assert!(!is_origin_allowed(
+            "https://api.example.com.attacker.com",
+            "api.example.com",
+            &[]
+        ));
 
         // Userinfo (@) spoofing must be rejected
-        assert!(!is_origin_allowed("http://localhost:80@attacker.com", "localhost:4500", &[]));
-        assert!(!is_origin_allowed("https://api.example.com:80@attacker.com", "api.example.com", &[]));
+        assert!(!is_origin_allowed(
+            "http://localhost:80@attacker.com",
+            "localhost:4500",
+            &[]
+        ));
+        assert!(!is_origin_allowed(
+            "https://api.example.com:80@attacker.com",
+            "api.example.com",
+            &[]
+        ));
 
         // Wildcard CORS must not bypass cookie CSRF check
         assert!(!is_origin_allowed(

@@ -55,6 +55,185 @@ fn is_safe_web_media_type(content_type: &str) -> bool {
     ct.starts_with("video/") || ct.starts_with("audio/") || ct.starts_with("image/")
 }
 
+/// Builds a sanitized ASCII-safe `Content-Disposition` header value from an object key.
+fn build_content_disposition(key: &str, inline: bool) -> String {
+    let filename = key.rsplit(['/', '\\']).next().unwrap_or("blob.bin");
+    let safe_filename: String = filename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+        .collect();
+    let mode = if inline { "inline" } else { "attachment" };
+    format!("{}; filename=\"{}\"", mode, safe_filename)
+}
+
+/// Returns the Content-Security-Policy header value for blob responses.
+fn blob_csp_header(is_media: bool) -> &'static str {
+    if is_media {
+        "default-src 'none'; media-src 'self' * blob: data:; img-src 'self' * blob: data:; style-src 'unsafe-inline'; font-src 'self' data:;"
+    } else {
+        "default-src 'none'; frame-ancestors 'none'; sandbox;"
+    }
+}
+
+/// Converts a `BlobData` payload into an Axum streaming/inline HTTP `Body`.
+fn blob_data_to_body(data: BlobData) -> Body {
+    match data {
+        BlobData::Inline(bytes) => Body::from(bytes),
+        BlobData::File(file, len) => {
+            use tokio::io::AsyncReadExt;
+            Body::from_stream(ReaderStream::with_capacity(
+                file.take(len),
+                STREAM_CHUNK_BUFFER_SIZE,
+            ))
+        }
+    }
+}
+
+/// Evaluates `If-None-Match` and `If-Modified-Since` conditional GET headers, returning `304 Not Modified` when matched.
+fn check_conditional_not_modified(
+    headers: &HeaderMap,
+    etag_val: &str,
+    raw_hash: &str,
+    created_at: i64,
+    last_modified: Option<&str>,
+    cache_control: Option<&str>,
+    no_store_ticket: bool,
+) -> Result<Option<Response>, AxiomError> {
+    let inm_matches = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|inm| {
+            let t = inm.trim();
+            t == etag_val || t == raw_hash
+        });
+
+    let ims_matches = !inm_matches
+        && headers
+            .get(header::IF_MODIFIED_SINCE)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|ims| chrono::DateTime::parse_from_rfc2822(ims).ok())
+            .is_some_and(|client_time| created_at <= client_time.timestamp());
+
+    if !inm_matches && !ims_matches {
+        return Ok(None);
+    }
+
+    let mut builder = Response::builder()
+        .status(StatusCode::NOT_MODIFIED)
+        .header(header::ETAG, etag_val);
+    if no_store_ticket {
+        builder = builder
+            .header(
+                header::CACHE_CONTROL,
+                "private, no-cache, no-store, must-revalidate, max-age=0",
+            )
+            .header(header::PRAGMA, "no-cache")
+            .header(header::EXPIRES, "0");
+    } else if let Some(cc) = cache_control {
+        builder = builder.header(header::CACHE_CONTROL, cc);
+    }
+    if let Some(lm) = last_modified {
+        builder = builder.header(header::LAST_MODIFIED, lm);
+    }
+    let resp = builder.body(Body::empty()).map_err(|e| {
+        AxiomError::new(
+            "RESPONSE_BUILD_FAILED",
+            &e.to_string(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+    })?;
+    Ok(Some(resp))
+}
+
+/// Parses HTTP `If-Range` and `Range: bytes=...` headers with adaptive media/download capping (256 MB max).
+fn parse_http_byte_range(
+    headers: &HeaderMap,
+    etag_val: &str,
+    raw_hash: &str,
+    last_modified: Option<&str>,
+    total_size: u64,
+    is_media: bool,
+) -> Result<Option<(u64, Option<u64>)>, AxiomError> {
+    const MAX_RANGE_BYTES: u64 = 256 * 1024 * 1024;
+    let if_range_matches =
+        if let Some(ir) = headers.get(header::IF_RANGE).and_then(|h| h.to_str().ok()) {
+            let ir = ir.trim();
+            ir == etag_val || ir == raw_hash || last_modified == Some(ir)
+        } else {
+            true
+        };
+
+    let Some(r) = headers.get(header::RANGE).and_then(|h| h.to_str().ok()) else {
+        return Ok(None);
+    };
+    if !if_range_matches {
+        // RFC 9110: Ignore Range and serve full 200 OK if If-Range validator mismatches.
+        return Ok(None);
+    }
+    if r.contains(',') {
+        return Err(AxiomError::new(
+            "RANGE_NOT_SATISFIABLE",
+            "Multiple ranges are not supported",
+            StatusCode::RANGE_NOT_SATISFIABLE,
+        ));
+    }
+    let Some(spec) = r.strip_prefix("bytes=") else {
+        return Err(AxiomError::new(
+            "RANGE_NOT_SATISFIABLE",
+            "Invalid Range header",
+            StatusCode::RANGE_NOT_SATISFIABLE,
+        ));
+    };
+
+    let mut parts = spec.split('-');
+    let start_str = parts.next().unwrap_or("").trim();
+    let end_str = parts.next().unwrap_or("").trim();
+
+    if start_str.is_empty() && !end_str.is_empty() {
+        let suffix = end_str.parse::<u64>().map_err(|_| {
+            AxiomError::new(
+                "RANGE_NOT_SATISFIABLE",
+                "Invalid Range header",
+                StatusCode::RANGE_NOT_SATISFIABLE,
+            )
+        })?;
+        let start = total_size.saturating_sub(suffix.min(MAX_RANGE_BYTES));
+        return Ok(Some((start, None)));
+    }
+
+    let start = start_str.parse::<u64>().map_err(|_| {
+        AxiomError::new(
+            "RANGE_NOT_SATISFIABLE",
+            "Invalid Range header",
+            StatusCode::RANGE_NOT_SATISFIABLE,
+        )
+    })?;
+
+    let chunk_limit = if is_media {
+        MEDIA_RANGE_CHUNK_BYTES
+    } else {
+        MAX_RANGE_BYTES
+    };
+    let end = if end_str.is_empty() {
+        Some(start.saturating_add(chunk_limit).saturating_sub(1))
+    } else {
+        let parsed_end = end_str.parse::<u64>().map_err(|_| {
+            AxiomError::new(
+                "RANGE_NOT_SATISFIABLE",
+                "Invalid Range header",
+                StatusCode::RANGE_NOT_SATISFIABLE,
+            )
+        })?;
+        Some(if parsed_end < start {
+            parsed_end
+        } else {
+            start.saturating_add((parsed_end.saturating_sub(start)).min(MAX_RANGE_BYTES))
+        })
+    };
+
+    Ok(Some((start, end)))
+}
+
 /// Converts internal `BlobError` into an appropriate public `AxiomError` HTTP response.
 fn map_blob_error(err: BlobError) -> AxiomError {
     match err {
@@ -286,76 +465,18 @@ pub async fn get_blob_handler(
             .map(|q| q.contains("ticket_sig="))
             .unwrap_or(false);
 
-    // 2. Conditional GET: check If-None-Match for cache revalidation
-    if let Some(inm) = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|h| h.to_str().ok())
-    {
-        if inm.trim() == etag_val.as_str() || inm.trim() == meta.hash.as_str() {
-            let mut res_builder = Response::builder()
-                .status(StatusCode::NOT_MODIFIED)
-                .header(header::ETAG, &etag_val);
-            if is_ticket_auth {
-                res_builder = res_builder
-                    .header(
-                        header::CACHE_CONTROL,
-                        "private, no-cache, no-store, must-revalidate, max-age=0",
-                    )
-                    .header(header::PRAGMA, "no-cache")
-                    .header(header::EXPIRES, "0");
-            }
-            if let Some(ref lm) = last_modified {
-                res_builder = res_builder.header(header::LAST_MODIFIED, lm.as_str());
-            }
-            return res_builder.body(Body::empty()).map_err(|e| {
-                AxiomError::new(
-                    "RESPONSE_BUILD_FAILED",
-                    &e.to_string(),
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )
-            });
-        }
+    // 2. Conditional GET: check If-None-Match & If-Modified-Since
+    if let Some(resp) = check_conditional_not_modified(
+        &headers,
+        &etag_val,
+        &meta.hash,
+        meta.created_at,
+        last_modified.as_deref(),
+        None,
+        is_ticket_auth,
+    )? {
+        return Ok(resp);
     }
-
-    // 3. Conditional GET: check If-Modified-Since
-    if let Some(ims) = headers
-        .get(header::IF_MODIFIED_SINCE)
-        .and_then(|h| h.to_str().ok())
-    {
-        if let Ok(client_time) = chrono::DateTime::parse_from_rfc2822(ims) {
-            if meta.created_at <= client_time.timestamp() {
-                let mut res_builder = Response::builder()
-                    .status(StatusCode::NOT_MODIFIED)
-                    .header(header::ETAG, &etag_val);
-                if is_ticket_auth {
-                    res_builder = res_builder
-                        .header(
-                            header::CACHE_CONTROL,
-                            "private, no-cache, no-store, must-revalidate, max-age=0",
-                        )
-                        .header(header::PRAGMA, "no-cache")
-                        .header(header::EXPIRES, "0");
-                }
-                if let Some(ref lm) = last_modified {
-                    res_builder = res_builder.header(header::LAST_MODIFIED, lm.as_str());
-                }
-                return res_builder.body(Body::empty()).map_err(|e| {
-                    AxiomError::new(
-                        "RESPONSE_BUILD_FAILED",
-                        &e.to_string(),
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                    )
-                });
-            }
-        }
-    }
-
-    // Determine filename for safe Content-Disposition
-    let filename = key.rsplit(['/', '\\']).next().unwrap_or("blob.bin");
-    let safe_filename: String = filename
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
-        .collect();
 
     // Check if inline disposition is explicitly requested (e.g. video/audio streaming or preview)
     let is_inline = raw_query
@@ -369,12 +490,7 @@ pub async fn get_blob_handler(
     let is_safe_media = is_safe_web_media_type(&meta.content_type);
 
     let is_media = is_safe_media || (is_inline && !is_dangerous_type);
-
-    let disposition = if is_media {
-        format!("inline; filename=\"{}\"", safe_filename)
-    } else {
-        format!("attachment; filename=\"{}\"", safe_filename)
-    };
+    let disposition = build_content_disposition(&key, is_media);
 
     let cache_control = if is_ticket_auth {
         "private, no-cache, no-store, must-revalidate, max-age=0"
@@ -382,95 +498,15 @@ pub async fn get_blob_handler(
         "private, no-cache, must-revalidate"
     };
 
-    // 4. RFC 9110 §13.1.2: If-Range validator check
-    let if_range_matches =
-        if let Some(ir) = headers.get(header::IF_RANGE).and_then(|h| h.to_str().ok()) {
-            let ir = ir.trim();
-            ir == etag_val || ir == meta.hash || last_modified.as_deref() == Some(ir)
-        } else {
-            true
-        };
-
-    // Check for HTTP Range header. Max single range: 256 MB (bandwidth/DoS cap, L-fix).
-    const MAX_RANGE_BYTES: u64 = 256 * 1024 * 1024;
-    let range_hdr = headers.get(header::RANGE).and_then(|h| h.to_str().ok());
-    let parsed_range = if range_hdr.is_some() && !if_range_matches {
-        // RFC 9110: If If-Range validator does not match current representation, ignore Range and serve entire 200 OK
-        None
-    } else if let Some(r) = range_hdr {
-        if r.contains(',') {
-            return Err(AxiomError::new(
-                "RANGE_NOT_SATISFIABLE",
-                "Multiple ranges are not supported",
-                StatusCode::RANGE_NOT_SATISFIABLE,
-            ));
-        }
-        if let Some(spec) = r.strip_prefix("bytes=") {
-            let mut parts = spec.split('-');
-            let start_str = parts.next().unwrap_or("").trim();
-            let end_str = parts.next().unwrap_or("").trim();
-
-            if start_str.is_empty() && !end_str.is_empty() {
-                // Suffix range: bytes=-500 (last 500 bytes), capped at 256 MB.
-                if let Ok(suffix) = end_str.parse::<u64>() {
-                    let suffix = suffix.min(MAX_RANGE_BYTES);
-                    let start = meta.size.saturating_sub(suffix);
-                    Some((start, None))
-                } else {
-                    return Err(AxiomError::new(
-                        "RANGE_NOT_SATISFIABLE",
-                        "Invalid Range header",
-                        StatusCode::RANGE_NOT_SATISFIABLE,
-                    ));
-                }
-            } else if let Ok(start) = start_str.parse::<u64>() {
-                // Adaptive range capping: 4 MB for media streaming to ensure zero buffer stalls and low memory,
-                // and up to 256 MB for bulk non-media object downloads.
-                let chunk_limit = if is_media {
-                    MEDIA_RANGE_CHUNK_BYTES
-                } else {
-                    MAX_RANGE_BYTES
-                };
-                let end = if end_str.is_empty() {
-                    Some(start.saturating_add(chunk_limit).saturating_sub(1))
-                } else {
-                    end_str.parse::<u64>().ok().map(|e| {
-                        if e < start {
-                            e
-                        } else {
-                            start.saturating_add((e.saturating_sub(start)).min(MAX_RANGE_BYTES))
-                        }
-                    })
-                };
-                // Unparseable end with explicit `-` still fails closed.
-                let end = match (end_str.is_empty(), end) {
-                    (false, None) => {
-                        return Err(AxiomError::new(
-                            "RANGE_NOT_SATISFIABLE",
-                            "Invalid Range header",
-                            StatusCode::RANGE_NOT_SATISFIABLE,
-                        ));
-                    }
-                    (_, e) => e,
-                };
-                Some((start, end))
-            } else {
-                return Err(AxiomError::new(
-                    "RANGE_NOT_SATISFIABLE",
-                    "Invalid Range header",
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                ));
-            }
-        } else {
-            return Err(AxiomError::new(
-                "RANGE_NOT_SATISFIABLE",
-                "Invalid Range header",
-                StatusCode::RANGE_NOT_SATISFIABLE,
-            ));
-        }
-    } else {
-        None
-    };
+    // 3. RFC 9110 Range & If-Range handling
+    let parsed_range = parse_http_byte_range(
+        &headers,
+        &etag_val,
+        &meta.hash,
+        last_modified.as_deref(),
+        meta.size,
+        is_media,
+    )?;
 
     if let Some((start, end)) = parsed_range {
         let (meta, byte_range, data) = engine
@@ -494,14 +530,7 @@ pub async fn get_blob_handler(
             .header(header::CACHE_CONTROL, cache_control)
             .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
             .header(header::CONTENT_DISPOSITION, disposition.clone())
-            .header(
-                header::CONTENT_SECURITY_POLICY,
-                if is_media {
-                    "default-src 'none'; media-src 'self' * blob: data:; img-src 'self' * blob: data:; style-src 'unsafe-inline'; font-src 'self' data:;"
-                } else {
-                    "default-src 'none'; frame-ancestors 'none'; sandbox;"
-                },
-            );
+            .header(header::CONTENT_SECURITY_POLICY, blob_csp_header(is_media));
 
         if is_ticket_auth {
             response_builder = response_builder
@@ -513,30 +542,13 @@ pub async fn get_blob_handler(
             response_builder = response_builder.header(header::LAST_MODIFIED, lm.as_str());
         }
 
-        return match data {
-            BlobData::Inline(bytes) => {
-                let body = Body::from(bytes);
-                response_builder.body(body).map_err(|e| {
-                    AxiomError::new(
-                        "RESPONSE_BUILD_FAILED",
-                        &e.to_string(),
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                    )
-                })
-            }
-            BlobData::File(file, len) => {
-                use tokio::io::AsyncReadExt;
-                let stream = ReaderStream::with_capacity(file.take(len), STREAM_CHUNK_BUFFER_SIZE);
-                let body = Body::from_stream(stream);
-                response_builder.body(body).map_err(|e| {
-                    AxiomError::new(
-                        "RESPONSE_BUILD_FAILED",
-                        &e.to_string(),
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                    )
-                })
-            }
-        };
+        return response_builder.body(blob_data_to_body(data)).map_err(|e| {
+            AxiomError::new(
+                "RESPONSE_BUILD_FAILED",
+                &e.to_string(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            )
+        });
     }
 
     let data = engine
@@ -553,14 +565,7 @@ pub async fn get_blob_handler(
         .header(header::CACHE_CONTROL, cache_control)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::CONTENT_DISPOSITION, disposition)
-        .header(
-            header::CONTENT_SECURITY_POLICY,
-            if is_media {
-                "default-src 'none'; media-src 'self' * blob: data:; img-src 'self' * blob: data:; style-src 'unsafe-inline'; font-src 'self' data:;"
-            } else {
-                "default-src 'none'; frame-ancestors 'none'; sandbox;"
-            },
-        );
+        .header(header::CONTENT_SECURITY_POLICY, blob_csp_header(is_media));
 
     if is_ticket_auth {
         response_builder = response_builder
@@ -572,30 +577,13 @@ pub async fn get_blob_handler(
         response_builder = response_builder.header(header::LAST_MODIFIED, lm.as_str());
     }
 
-    match data {
-        BlobData::Inline(bytes) => {
-            let body = Body::from(bytes);
-            response_builder.body(body).map_err(|e| {
-                AxiomError::new(
-                    "RESPONSE_BUILD_FAILED",
-                    &e.to_string(),
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )
-            })
-        }
-        BlobData::File(file, len) => {
-            use tokio::io::AsyncReadExt;
-            let stream = ReaderStream::with_capacity(file.take(len), STREAM_CHUNK_BUFFER_SIZE);
-            let body = Body::from_stream(stream);
-            response_builder.body(body).map_err(|e| {
-                AxiomError::new(
-                    "RESPONSE_BUILD_FAILED",
-                    &e.to_string(),
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )
-            })
-        }
-    }
+    response_builder.body(blob_data_to_body(data)).map_err(|e| {
+        AxiomError::new(
+            "RESPONSE_BUILD_FAILED",
+            &e.to_string(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+    })
 }
 
 /// Retrieves metadata only for a blob.
@@ -616,12 +604,7 @@ pub async fn head_blob_handler(
             .map(|q| q.contains("ticket_sig="))
             .unwrap_or(false);
 
-    let filename = key.rsplit(['/', '\\']).next().unwrap_or("blob.bin");
-    let safe_filename: String = filename
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
-        .collect();
-    let disposition = format!("attachment; filename=\"{}\"", safe_filename);
+    let disposition = build_content_disposition(&key, false);
 
     let cache_control = if is_ticket_auth {
         "private, no-cache, no-store, must-revalidate, max-age=0"
@@ -2688,159 +2671,31 @@ pub async fn get_public_blob_handler(
     let last_modified =
         chrono::DateTime::from_timestamp(meta.created_at, 0).map(|dt| dt.to_rfc2822());
 
-    if let Some(inm) = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|h| h.to_str().ok())
-    {
-        if inm.trim() == etag_val || inm.trim() == meta.hash {
-            let mut resp_builder = Response::builder()
-                .status(StatusCode::NOT_MODIFIED)
-                .header(header::ETAG, &etag_val)
-                .header(header::CACHE_CONTROL, "public, max-age=0, must-revalidate");
-            if let Some(ref lm) = last_modified {
-                resp_builder = resp_builder.header(header::LAST_MODIFIED, lm.as_str());
-            }
-            let mut resp = resp_builder.body(Body::empty()).map_err(|e| {
-                tracing::error!("Response build error: {}", e);
-                AxiomError::new(
-                    "INTERNAL_ERROR",
-                    "Failed to build response",
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )
-            })?;
-            apply_cors_headers(&mut resp, &engine, &namespace, Some(&headers));
-            return Ok(resp);
-        }
+    if let Some(mut resp) = check_conditional_not_modified(
+        &headers,
+        &etag_val,
+        &meta.hash,
+        meta.created_at,
+        last_modified.as_deref(),
+        Some("public, max-age=0, must-revalidate"),
+        false,
+    )? {
+        apply_cors_headers(&mut resp, &engine, &namespace, Some(&headers));
+        return Ok(resp);
     }
-
-    if let Some(ims) = headers
-        .get(header::IF_MODIFIED_SINCE)
-        .and_then(|h| h.to_str().ok())
-    {
-        if let Ok(client_time) = chrono::DateTime::parse_from_rfc2822(ims) {
-            if meta.created_at <= client_time.timestamp() {
-                let mut resp_builder = Response::builder()
-                    .status(StatusCode::NOT_MODIFIED)
-                    .header(header::ETAG, &etag_val)
-                    .header(header::CACHE_CONTROL, "public, max-age=0, must-revalidate");
-                if let Some(ref lm) = last_modified {
-                    resp_builder = resp_builder.header(header::LAST_MODIFIED, lm.as_str());
-                }
-                let mut resp = resp_builder.body(Body::empty()).map_err(|e| {
-                    tracing::error!("Response build error: {}", e);
-                    AxiomError::new(
-                        "INTERNAL_ERROR",
-                        "Failed to build response",
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                    )
-                })?;
-                apply_cors_headers(&mut resp, &engine, &namespace, Some(&headers));
-                return Ok(resp);
-            }
-        }
-    }
-
-    // Determine filename and disposition (inline for web media, attachment for executable/HTML/SVG)
-    let filename = key.rsplit(['/', '\\']).next().unwrap_or("blob.bin");
-    let safe_filename: String = filename
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
-        .collect();
 
     let is_web_media = is_safe_web_media_type(&meta.content_type);
-
-    let disposition = if is_web_media {
-        format!("inline; filename=\"{}\"", safe_filename)
-    } else {
-        format!("attachment; filename=\"{}\"", safe_filename)
-    };
+    let disposition = build_content_disposition(&key, is_web_media);
 
     // Range handling & RFC 9110 §13.1.2 If-Range validator check
-    const MAX_RANGE_BYTES: u64 = 256 * 1024 * 1024;
-    let if_range_matches =
-        if let Some(ir) = headers.get(header::IF_RANGE).and_then(|h| h.to_str().ok()) {
-            let ir = ir.trim();
-            ir == etag_val || ir == meta.hash || last_modified.as_deref() == Some(ir)
-        } else {
-            true
-        };
-
-    let range_hdr = headers.get(header::RANGE).and_then(|h| h.to_str().ok());
-    let parsed_range = if range_hdr.is_some() && !if_range_matches {
-        // RFC 9110: If If-Range validator does not match current representation, ignore Range and serve entire 200 OK
-        None
-    } else if let Some(r) = range_hdr {
-        if r.contains(',') {
-            return Err(AxiomError::new(
-                "RANGE_NOT_SATISFIABLE",
-                "Multiple ranges are not supported",
-                StatusCode::RANGE_NOT_SATISFIABLE,
-            ));
-        }
-        if let Some(spec) = r.strip_prefix("bytes=") {
-            let mut parts = spec.split('-');
-            let start_str = parts.next().unwrap_or("").trim();
-            let end_str = parts.next().unwrap_or("").trim();
-
-            if start_str.is_empty() && !end_str.is_empty() {
-                if let Ok(suffix) = end_str.parse::<u64>() {
-                    let suffix = suffix.min(MAX_RANGE_BYTES);
-                    let start = meta.size.saturating_sub(suffix);
-                    Some((start, None))
-                } else {
-                    return Err(AxiomError::new(
-                        "RANGE_NOT_SATISFIABLE",
-                        "Invalid Range header",
-                        StatusCode::RANGE_NOT_SATISFIABLE,
-                    ));
-                }
-            } else if let Ok(start) = start_str.parse::<u64>() {
-                // Adaptive range capping: 4 MB for web media streaming to ensure zero buffer stalls and low memory,
-                // and up to 256 MB for bulk non-media object downloads.
-                let chunk_limit = if is_web_media {
-                    MEDIA_RANGE_CHUNK_BYTES
-                } else {
-                    MAX_RANGE_BYTES
-                };
-                let end = if end_str.is_empty() {
-                    Some(start.saturating_add(chunk_limit).saturating_sub(1))
-                } else {
-                    end_str.parse::<u64>().ok().map(|e| {
-                        if e < start {
-                            e
-                        } else {
-                            start.saturating_add((e.saturating_sub(start)).min(MAX_RANGE_BYTES))
-                        }
-                    })
-                };
-                let end = match (end_str.is_empty(), end) {
-                    (false, None) => {
-                        return Err(AxiomError::new(
-                            "RANGE_NOT_SATISFIABLE",
-                            "Invalid Range header",
-                            StatusCode::RANGE_NOT_SATISFIABLE,
-                        ))
-                    }
-                    (_, e) => e,
-                };
-                Some((start, end))
-            } else {
-                return Err(AxiomError::new(
-                    "RANGE_NOT_SATISFIABLE",
-                    "Invalid Range header",
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                ));
-            }
-        } else {
-            return Err(AxiomError::new(
-                "RANGE_NOT_SATISFIABLE",
-                "Invalid Range header",
-                StatusCode::RANGE_NOT_SATISFIABLE,
-            ));
-        }
-    } else {
-        None
-    };
+    let parsed_range = parse_http_byte_range(
+        &headers,
+        &etag_val,
+        &meta.hash,
+        last_modified.as_deref(),
+        meta.size,
+        is_web_media,
+    )?;
 
     let response_builder = if let Some((start, end)) = parsed_range {
         let (meta, byte_range, data) = engine
@@ -2866,26 +2721,14 @@ pub async fn get_public_blob_handler(
             .header(header::CONTENT_DISPOSITION, disposition.clone())
             .header(
                 header::CONTENT_SECURITY_POLICY,
-                if is_web_media {
-                    "default-src 'none'; media-src 'self' * blob: data:; img-src 'self' * blob: data:; style-src 'unsafe-inline'; font-src 'self' data:;"
-                } else {
-                    "default-src 'none'; frame-ancestors 'none'; sandbox;"
-                },
+                blob_csp_header(is_web_media),
             );
 
         if let Some(ref lm) = last_modified {
             builder = builder.header(header::LAST_MODIFIED, lm.as_str());
         }
 
-        let mut resp = match data {
-            BlobData::Inline(bytes) => builder.body(Body::from(bytes)),
-            BlobData::File(file, len) => {
-                use tokio::io::AsyncReadExt;
-                let stream = ReaderStream::with_capacity(file.take(len), STREAM_CHUNK_BUFFER_SIZE);
-                builder.body(Body::from_stream(stream))
-            }
-        }
-        .map_err(|e| {
+        let mut resp = builder.body(blob_data_to_body(data)).map_err(|e| {
             tracing::error!("Response build error: {}", e);
             AxiomError::new(
                 "INTERNAL_ERROR",
@@ -2918,11 +2761,7 @@ pub async fn get_public_blob_handler(
             .header(header::CONTENT_DISPOSITION, disposition)
             .header(
                 header::CONTENT_SECURITY_POLICY,
-                if is_web_media {
-                    "default-src 'none'; media-src 'self' * blob: data:; img-src 'self' * blob: data:; style-src 'unsafe-inline'; font-src 'self' data:;"
-                } else {
-                    "default-src 'none'; frame-ancestors 'none'; sandbox;"
-                },
+                blob_csp_header(is_web_media),
             );
 
         if let Some(ref lm) = last_modified {
@@ -2935,22 +2774,16 @@ pub async fn get_public_blob_handler(
         .get_data_for_meta(&meta)
         .await
         .map_err(map_blob_error)?;
-    let mut resp = match data {
-        BlobData::Inline(bytes) => response_builder.body(Body::from(bytes)),
-        BlobData::File(file, len) => {
-            use tokio::io::AsyncReadExt;
-            let stream = ReaderStream::with_capacity(file.take(len), STREAM_CHUNK_BUFFER_SIZE);
-            response_builder.body(Body::from_stream(stream))
-        }
-    }
-    .map_err(|e| {
-        tracing::error!("Response build error: {}", e);
-        AxiomError::new(
-            "INTERNAL_ERROR",
-            "Failed to build response",
-            StatusCode::INTERNAL_SERVER_ERROR,
-        )
-    })?;
+    let mut resp = response_builder
+        .body(blob_data_to_body(data))
+        .map_err(|e| {
+            tracing::error!("Response build error: {}", e);
+            AxiomError::new(
+                "INTERNAL_ERROR",
+                "Failed to build response",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            )
+        })?;
 
     for (k, v) in &meta.metadata {
         if let (Ok(name), Ok(val)) = (
@@ -2985,19 +2818,8 @@ pub async fn head_public_blob_handler(
     }
 
     let meta = engine.head(&namespace, &key).map_err(map_blob_error)?;
-    let filename = key.rsplit(['/', '\\']).next().unwrap_or("blob.bin");
-    let safe_filename: String = filename
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
-        .collect();
-
     let is_web_media = is_safe_web_media_type(&meta.content_type);
-
-    let disposition = if is_web_media {
-        format!("inline; filename=\"{}\"", safe_filename)
-    } else {
-        format!("attachment; filename=\"{}\"", safe_filename)
-    };
+    let disposition = build_content_disposition(&key, is_web_media);
 
     let mut resp = Response::builder()
         .status(StatusCode::OK)

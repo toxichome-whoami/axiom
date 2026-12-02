@@ -329,7 +329,14 @@ fn sanitize_db_error(raw_err: &str) -> String {
 /// dollar-quoted strings ($$...$$, $tag$...$tag$), line comments (-- ...), block comments (/* ... */),
 /// and PostgreSQL JSONB operators (?|, ?&) to prevent corrupting literal text and operators.
 /// Preserves multibyte UTF-8 characters without byte-level corruption or unsafe transmutation.
-pub fn format_postgres_placeholders(sql: &str) -> String {
+/// Converts positional '?' placeholders into dialect-specific positional bind markers (`$1` or `:1`).
+/// Respects single-quoted strings, double-quoted identifiers, line/block comments, and optional dollar-quoted strings.
+fn format_positional_placeholders(
+    sql: &str,
+    prefix: char,
+    handle_dollar_quotes: bool,
+    preserve_pg_jsonb_ops: bool,
+) -> String {
     if !sql.contains('?') {
         return sql.to_string();
     }
@@ -349,11 +356,7 @@ pub fn format_postgres_placeholders(sql: &str) -> String {
     let mut i = 0;
     while i < len {
         let b = bytes[i];
-        let next_b = if i + 1 < len {
-            Some(bytes[i + 1])
-        } else {
-            None
-        };
+        let next_b = bytes.get(i + 1).copied();
 
         if in_line_comment {
             if b == b'\n' {
@@ -389,9 +392,8 @@ pub fn format_postgres_placeholders(sql: &str) -> String {
                 if next_b == Some(b'\'') {
                     i += 2;
                     continue;
-                } else {
-                    in_single_quote = false;
                 }
+                in_single_quote = false;
             }
             i += 1;
             continue;
@@ -402,9 +404,8 @@ pub fn format_postgres_placeholders(sql: &str) -> String {
                 if next_b == Some(b'"') {
                     i += 2;
                     continue;
-                } else {
-                    in_double_quote = false;
                 }
+                in_double_quote = false;
             }
             i += 1;
             continue;
@@ -422,14 +423,13 @@ pub fn format_postgres_placeholders(sql: &str) -> String {
             continue;
         }
 
-        if b == b'$' {
+        if handle_dollar_quotes && b == b'$' {
             let mut j = i + 1;
             while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
                 j += 1;
             }
             if j < len && bytes[j] == b'$' {
-                let tag = &bytes[i..=j];
-                dollar_quote_tag = Some(tag);
+                dollar_quote_tag = Some(&bytes[i..=j]);
                 i = j + 1;
                 continue;
             }
@@ -448,12 +448,12 @@ pub fn format_postgres_placeholders(sql: &str) -> String {
         }
 
         if b == b'?' {
-            if next_b == Some(b'|') || next_b == Some(b'&') {
+            if preserve_pg_jsonb_ops && (next_b == Some(b'|') || next_b == Some(b'&')) {
                 i += 1;
                 continue;
             }
             out.push_str(&sql[last_copied..i]);
-            let _ = write!(out, "${}", param_idx);
+            let _ = write!(out, "{}{}", prefix, param_idx);
             param_idx += 1;
             i += 1;
             last_copied = i;
@@ -467,117 +467,135 @@ pub fn format_postgres_placeholders(sql: &str) -> String {
     out
 }
 
-/// Converts positional '?' placeholders into Oracle-style positional bind markers (:1, :2, ...)
-/// Invariant: Respects single-quoted strings ('...'), double-quoted identifiers ("..."),
-/// line comments (-- ...), and block comments (/* ... */).
-/// Preserves multibyte UTF-8 characters without byte-level corruption.
+/// Converts positional '?' placeholders into PostgreSQL-style positional parameters ($1, $2, ...).
+pub fn format_postgres_placeholders(sql: &str) -> String {
+    format_positional_placeholders(sql, '$', true, true)
+}
+
+/// Converts positional '?' placeholders into Oracle-style positional bind markers (:1, :2, ...).
 pub fn format_oracle_placeholders(sql: &str) -> String {
+    format_positional_placeholders(sql, ':', false, false)
+}
+
+/// Formats `?` placeholders in SQL for the target database dialect, borrowing when no rewrite is needed.
+fn format_sql_placeholders_for_dialect<'a>(
+    sql: &'a str,
+    dialect: &str,
+) -> std::borrow::Cow<'a, str> {
     if !sql.contains('?') {
-        return sql.to_string();
+        return std::borrow::Cow::Borrowed(sql);
     }
-    use std::fmt::Write;
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len + 16);
-    let mut param_idx = 1;
-    let mut last_copied = 0;
+    if dialect == "postgres" || dialect == "any" {
+        std::borrow::Cow::Owned(format_postgres_placeholders(sql))
+    } else if dialect == "oracle" {
+        std::borrow::Cow::Owned(format_oracle_placeholders(sql))
+    } else {
+        std::borrow::Cow::Borrowed(sql)
+    }
+}
 
-    let mut in_single_quote = false;
-    let mut in_double_quote = false;
-    let mut in_line_comment = false;
-    let mut in_block_comment = false;
+/// Parses a Row-Level Security predicate into an AST expression, failing closed with 403 on malformed predicates.
+fn parse_rls_predicate_expr(
+    dialect_name: &str,
+    tbl: &str,
+    rls_pred: &str,
+) -> Result<sqlparser::ast::Expr, AxiomError> {
+    let mut rls_stmts =
+        parse_sql_with_dialect(dialect_name, &format!("SELECT 1 WHERE ({})", rls_pred)).map_err(
+            |e| {
+                AxiomError::new(
+                    "AUTH_FORBIDDEN",
+                    &format!(
+                        "Invalid Row-Level Security predicate for table '{}': {}",
+                        tbl, e
+                    ),
+                    StatusCode::FORBIDDEN,
+                )
+            },
+        )?;
+    if let Some(sqlparser::ast::Statement::Query(rls_q)) = rls_stmts.pop() {
+        if let sqlparser::ast::SetExpr::Select(rls_sel) = *rls_q.body {
+            if let Some(rls_expr) = rls_sel.selection {
+                return Ok(rls_expr);
+            }
+        }
+    }
+    Err(AxiomError::new(
+        "AUTH_FORBIDDEN",
+        &format!("Malformed Row-Level Security predicate for table '{}'", tbl),
+        StatusCode::FORBIDDEN,
+    ))
+}
 
-    let mut i = 0;
-    while i < len {
-        let b = bytes[i];
-        let next_b = if i + 1 < len {
-            Some(bytes[i + 1])
+/// Conjoins an RLS AST expression onto an optional WHERE selection expression.
+fn merge_and_selection(
+    selection: &mut Option<sqlparser::ast::Expr>,
+    rls_expr: sqlparser::ast::Expr,
+) {
+    *selection = Some(match selection.take() {
+        Some(existing) => sqlparser::ast::Expr::BinaryOp {
+            left: Box::new(existing),
+            op: sqlparser::ast::BinaryOperator::And,
+            right: Box::new(rls_expr),
+        },
+        None => rls_expr,
+    });
+}
+
+/// Appends an RLS predicate onto a SQL statement's WHERE clause.
+fn append_rls_where(sql: &mut String, rls_pred: &str) {
+    if sql.contains(" WHERE ") {
+        *sql = format!("{} AND ({})", sql, rls_pred);
+    } else {
+        *sql = format!("{} WHERE ({})", sql, rls_pred);
+    }
+}
+
+/// Resolves the primary key column name (falling back to `"id"`) and coerces `id` to numeric when the column is numeric.
+fn resolve_pk_col_and_value(
+    table_cols: Option<&[axiom_core::ColumnInfo]>,
+    id: &str,
+) -> (String, Value) {
+    let pk_col = table_cols
+        .and_then(|cols| cols.iter().find(|c| c.primary_key).map(|c| c.name.clone()))
+        .unwrap_or_else(|| "id".to_string());
+
+    let is_numeric = table_cols
+        .map(|cols| {
+            cols.iter().any(|c| {
+                c.name.eq_ignore_ascii_case(&pk_col) && {
+                    let ty = c.r#type.to_lowercase();
+                    ty.contains("int")
+                        || ty.contains("serial")
+                        || ty.contains("num")
+                        || ty.contains("dec")
+                        || ty.contains("float")
+                        || ty.contains("double")
+                }
+            })
+        })
+        .unwrap_or(false);
+
+    let val = if is_numeric {
+        if let Ok(i) = id.trim().parse::<i64>() {
+            Value::Number(i.into())
+        } else if let Ok(f) = id.trim().parse::<f64>() {
+            serde_json::Number::from_f64(f)
+                .map(Value::Number)
+                .unwrap_or_else(|| Value::String(id.to_string()))
         } else {
-            None
-        };
-
-        if in_line_comment {
-            if b == b'\n' {
-                in_line_comment = false;
-            }
-            i += 1;
-            continue;
+            Value::String(id.to_string())
         }
+    } else {
+        Value::String(id.to_string())
+    };
 
-        if in_block_comment {
-            if b == b'*' && next_b == Some(b'/') {
-                in_block_comment = false;
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
+    (pk_col, val)
+}
 
-        if in_single_quote {
-            if b == b'\'' {
-                if next_b == Some(b'\'') {
-                    i += 2;
-                    continue;
-                } else {
-                    in_single_quote = false;
-                }
-            }
-            i += 1;
-            continue;
-        }
-
-        if in_double_quote {
-            if b == b'"' {
-                if next_b == Some(b'"') {
-                    i += 2;
-                    continue;
-                } else {
-                    in_double_quote = false;
-                }
-            }
-            i += 1;
-            continue;
-        }
-
-        if b == b'-' && next_b == Some(b'-') {
-            in_line_comment = true;
-            i += 2;
-            continue;
-        }
-
-        if b == b'/' && next_b == Some(b'*') {
-            in_block_comment = true;
-            i += 2;
-            continue;
-        }
-
-        if b == b'\'' {
-            in_single_quote = true;
-            i += 1;
-            continue;
-        }
-
-        if b == b'"' {
-            in_double_quote = true;
-            i += 1;
-            continue;
-        }
-
-        if b == b'?' {
-            out.push_str(&sql[last_copied..i]);
-            let _ = write!(out, ":{}", param_idx);
-            param_idx += 1;
-            i += 1;
-            last_copied = i;
-            continue;
-        }
-
-        i += 1;
-    }
-
-    out.push_str(&sql[last_copied..len]);
-    out
+/// Invalidates cached query results after a mutation.
+fn invalidate_query_cache() {
+    axiom_cache::CacheEngine::invalidate_prefix("qc:");
 }
 
 fn parse_sql_with_dialect(
@@ -866,43 +884,10 @@ impl QueryExecutionPipeline {
                                 if let Some(rls_pred) =
                                     PolicyEngine::get_rls_predicate(auth, db_name, &tbl, "SELECT")
                                 {
-                                    let mut rls_stmts = parse_sql_with_dialect(
-                                        dialect_name,
-                                        &format!("SELECT 1 WHERE ({})", rls_pred),
-                                    ).map_err(|e| {
-                                        AxiomError::new(
-                                            "AUTH_FORBIDDEN",
-                                            &format!("Invalid Row-Level Security predicate for table '{}': {}", tbl, e),
-                                            StatusCode::FORBIDDEN,
-                                        )
-                                    })?;
-                                    if let Some(sqlparser::ast::Statement::Query(rls_q)) =
-                                        rls_stmts.pop()
-                                    {
-                                        if let sqlparser::ast::SetExpr::Select(rls_sel) =
-                                            *rls_q.body
-                                        {
-                                            if let Some(rls_expr) = rls_sel.selection {
-                                                select.selection = match select.selection.take() {
-                                                    Some(existing) => {
-                                                        Some(sqlparser::ast::Expr::BinaryOp {
-                                                            left: Box::new(existing),
-                                                            op: sqlparser::ast::BinaryOperator::And,
-                                                            right: Box::new(rls_expr),
-                                                        })
-                                                    }
-                                                    None => Some(rls_expr),
-                                                };
-                                                rls_rewritten = true;
-                                            }
-                                        }
-                                    } else {
-                                        return Err(AxiomError::new(
-                                            "AUTH_FORBIDDEN",
-                                            &format!("Malformed Row-Level Security predicate for table '{}'", tbl),
-                                            StatusCode::FORBIDDEN,
-                                        ));
-                                    }
+                                    let rls_expr =
+                                        parse_rls_predicate_expr(dialect_name, &tbl, &rls_pred)?;
+                                    merge_and_selection(&mut select.selection, rls_expr);
+                                    rls_rewritten = true;
                                 }
                             }
                         }
@@ -912,46 +897,9 @@ impl QueryExecutionPipeline {
                         if let Some(rls_pred) =
                             PolicyEngine::get_rls_predicate(auth, db_name, &tbl, "UPDATE")
                         {
-                            let mut rls_stmts = parse_sql_with_dialect(
-                                dialect_name,
-                                &format!("SELECT 1 WHERE ({})", rls_pred),
-                            )
-                            .map_err(|e| {
-                                AxiomError::new(
-                                    "AUTH_FORBIDDEN",
-                                    &format!(
-                                        "Invalid Row-Level Security predicate for table '{}': {}",
-                                        tbl, e
-                                    ),
-                                    StatusCode::FORBIDDEN,
-                                )
-                            })?;
-                            if let Some(sqlparser::ast::Statement::Query(rls_q)) = rls_stmts.pop() {
-                                if let sqlparser::ast::SetExpr::Select(rls_sel) = *rls_q.body {
-                                    if let Some(rls_expr) = rls_sel.selection {
-                                        update.selection = match update.selection.take() {
-                                            Some(existing) => {
-                                                Some(sqlparser::ast::Expr::BinaryOp {
-                                                    left: Box::new(existing),
-                                                    op: sqlparser::ast::BinaryOperator::And,
-                                                    right: Box::new(rls_expr),
-                                                })
-                                            }
-                                            None => Some(rls_expr),
-                                        };
-                                        rls_rewritten = true;
-                                    }
-                                }
-                            } else {
-                                return Err(AxiomError::new(
-                                    "AUTH_FORBIDDEN",
-                                    &format!(
-                                        "Malformed Row-Level Security predicate for table '{}'",
-                                        tbl
-                                    ),
-                                    StatusCode::FORBIDDEN,
-                                ));
-                            }
+                            let rls_expr = parse_rls_predicate_expr(dialect_name, &tbl, &rls_pred)?;
+                            merge_and_selection(&mut update.selection, rls_expr);
+                            rls_rewritten = true;
                         }
                     }
                     sqlparser::ast::Statement::Delete(delete) => {
@@ -971,44 +919,10 @@ impl QueryExecutionPipeline {
                             if let Some(rls_pred) =
                                 PolicyEngine::get_rls_predicate(auth, db_name, tbl, "DELETE")
                             {
-                                let mut rls_stmts = parse_sql_with_dialect(
-                                    dialect_name,
-                                    &format!("SELECT 1 WHERE ({})", rls_pred),
-                                ).map_err(|e| {
-                                    AxiomError::new(
-                                        "AUTH_FORBIDDEN",
-                                        &format!("Invalid Row-Level Security predicate for table '{}': {}", tbl, e),
-                                        StatusCode::FORBIDDEN,
-                                    )
-                                })?;
-                                if let Some(sqlparser::ast::Statement::Query(rls_q)) =
-                                    rls_stmts.pop()
-                                {
-                                    if let sqlparser::ast::SetExpr::Select(rls_sel) = *rls_q.body {
-                                        if let Some(rls_expr) = rls_sel.selection {
-                                            delete.selection = match delete.selection.take() {
-                                                Some(existing) => {
-                                                    Some(sqlparser::ast::Expr::BinaryOp {
-                                                        left: Box::new(existing),
-                                                        op: sqlparser::ast::BinaryOperator::And,
-                                                        right: Box::new(rls_expr),
-                                                    })
-                                                }
-                                                None => Some(rls_expr),
-                                            };
-                                            rls_rewritten = true;
-                                        }
-                                    }
-                                } else {
-                                    return Err(AxiomError::new(
-                                        "AUTH_FORBIDDEN",
-                                        &format!(
-                                            "Malformed Row-Level Security predicate for table '{}'",
-                                            tbl
-                                        ),
-                                        StatusCode::FORBIDDEN,
-                                    ));
-                                }
+                                let rls_expr =
+                                    parse_rls_predicate_expr(dialect_name, tbl, &rls_pred)?;
+                                merge_and_selection(&mut delete.selection, rls_expr);
+                                rls_rewritten = true;
                             }
                         }
                     }
@@ -1023,20 +937,16 @@ impl QueryExecutionPipeline {
             };
 
             // Format placeholders based on engine dialect
-            let opt_formatted_sql = if (dialect_name == "postgres" || dialect_name == "any")
-                && sql_for_format.contains('?')
-            {
-                Some(format_postgres_placeholders(&sql_for_format))
-            } else if dialect_name == "oracle" && sql_for_format.contains('?') {
-                Some(format_oracle_placeholders(&sql_for_format))
-            } else if dialect_name == "sqlite"
+            let opt_formatted_sql = if dialect_name == "sqlite"
                 && sql_for_format.to_ascii_uppercase().contains("PRAGMA")
             {
                 Some(normalize_sqlite_pragmas(&sql_for_format))
-            } else if rls_rewritten {
-                Some(sql_for_format)
             } else {
-                None
+                match format_sql_placeholders_for_dialect(&sql_for_format, dialect_name) {
+                    std::borrow::Cow::Owned(formatted) => Some(formatted),
+                    std::borrow::Cow::Borrowed(_) if rls_rewritten => Some(sql_for_format),
+                    std::borrow::Cow::Borrowed(_) => None,
+                }
             };
 
             let mult_stmts = if statements.len() > 1 {
@@ -1138,15 +1048,7 @@ impl QueryExecutionPipeline {
             let mut last_res = None;
             let mut exec_err = None;
             for (idx, stmt_str) in stmt_strs.iter().enumerate() {
-                let stmt_formatted = if (dialect_name == "postgres" || dialect_name == "any")
-                    && stmt_str.contains('?')
-                {
-                    format_postgres_placeholders(stmt_str)
-                } else if dialect_name == "oracle" && stmt_str.contains('?') {
-                    format_oracle_placeholders(stmt_str)
-                } else {
-                    stmt_str.clone()
-                };
+                let stmt_formatted = format_sql_placeholders_for_dialect(stmt_str, dialect_name);
 
                 let is_last = idx == stmt_strs.len() - 1;
                 let stmt_params = if is_last { params.as_slice() } else { &[] };
@@ -2099,15 +2001,6 @@ pub async fn update_row_by_id(
         })?;
     let table_cols = get_cached_table_columns(&engine, &db_name, &table_name).await;
 
-    let pk_col = if let Some(ref cols) = table_cols {
-        cols.iter()
-            .find(|c| c.primary_key)
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| "id".to_string())
-    } else {
-        "id".to_string()
-    };
-
     let mut update_data: std::collections::HashMap<String, Value> = match payload {
         Value::Object(map) => map.into_iter().collect(),
         _ => {
@@ -2131,31 +2024,7 @@ pub async fn update_row_by_id(
         crate::database::filter_builder::coerce_record_values(&mut update_data, cols);
     }
 
-    let is_numeric = table_cols
-        .as_ref()
-        .map(|cols| {
-            cols.iter().any(|c| {
-                c.name.eq_ignore_ascii_case(&pk_col)
-                    && (c.r#type.to_lowercase().contains("int")
-                        || c.r#type.to_lowercase().contains("serial")
-                        || c.r#type.to_lowercase().contains("num")
-                        || c.r#type.to_lowercase().contains("dec")
-                        || c.r#type.to_lowercase().contains("float")
-                        || c.r#type.to_lowercase().contains("double"))
-            })
-        })
-        .unwrap_or(false);
-
-    let id_val = if is_numeric {
-        if let Ok(i) = id.trim().parse::<i64>() {
-            Value::Number(i.into())
-        } else {
-            Value::String(id.clone())
-        }
-    } else {
-        Value::String(id.clone())
-    };
-
+    let (pk_col, id_val) = resolve_pk_col_and_value(table_cols.as_ref().map(|v| v.as_slice()), &id);
     let filter = std::collections::HashMap::from([(pk_col, id_val)]);
     let dialect = engine.dialect();
     let (mut sql, values) = crate::database::filter_builder::construct_update_dialect(
@@ -2167,20 +2036,10 @@ pub async fn update_row_by_id(
 
     if let Some(rls_pred) = PolicyEngine::get_rls_predicate(&auth, &db_name, &table_name, "UPDATE")
     {
-        if sql.contains(" WHERE ") {
-            sql = format!("{} AND ({})", sql, rls_pred);
-        } else {
-            sql = format!("{} WHERE ({})", sql, rls_pred);
-        }
+        append_rls_where(&mut sql, &rls_pred);
     }
 
-    let final_sql = if (dialect == "postgres" || dialect == "any") && sql.contains('?') {
-        format_postgres_placeholders(&sql)
-    } else if dialect == "oracle" && sql.contains('?') {
-        format_oracle_placeholders(&sql)
-    } else {
-        sql
-    };
+    let final_sql = format_sql_placeholders_for_dialect(&sql, dialect);
 
     let result = engine
         .execute(&final_sql, &values)
@@ -2196,8 +2055,7 @@ pub async fn update_row_by_id(
         ))
         .await;
     }
-    axiom_cache::CacheEngine::invalidate_prefix(&format!("qc:{}:", db_name));
-    axiom_cache::CacheEngine::invalidate_prefix("qc:");
+    invalidate_query_cache();
 
     Ok(axum::Json(serde_json::json!({
         "success": true,
@@ -2226,40 +2084,7 @@ pub async fn delete_row_by_id(
         })?;
     let table_cols = get_cached_table_columns(&engine, &db_name, &table_name).await;
 
-    let pk_col = if let Some(ref cols) = table_cols {
-        cols.iter()
-            .find(|c| c.primary_key)
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| "id".to_string())
-    } else {
-        "id".to_string()
-    };
-
-    let is_numeric = table_cols
-        .as_ref()
-        .map(|cols| {
-            cols.iter().any(|c| {
-                c.name.eq_ignore_ascii_case(&pk_col)
-                    && (c.r#type.to_lowercase().contains("int")
-                        || c.r#type.to_lowercase().contains("serial")
-                        || c.r#type.to_lowercase().contains("num")
-                        || c.r#type.to_lowercase().contains("dec")
-                        || c.r#type.to_lowercase().contains("float")
-                        || c.r#type.to_lowercase().contains("double"))
-            })
-        })
-        .unwrap_or(false);
-
-    let id_val = if is_numeric {
-        if let Ok(i) = id.trim().parse::<i64>() {
-            Value::Number(i.into())
-        } else {
-            Value::String(id.clone())
-        }
-    } else {
-        Value::String(id.clone())
-    };
-
+    let (pk_col, id_val) = resolve_pk_col_and_value(table_cols.as_ref().map(|v| v.as_slice()), &id);
     let filter = std::collections::HashMap::from([(pk_col, id_val)]);
     let dialect = engine.dialect();
     let (mut sql, values) =
@@ -2267,20 +2092,10 @@ pub async fn delete_row_by_id(
 
     if let Some(rls_pred) = PolicyEngine::get_rls_predicate(&auth, &db_name, &table_name, "DELETE")
     {
-        if sql.contains(" WHERE ") {
-            sql = format!("{} AND ({})", sql, rls_pred);
-        } else {
-            sql = format!("{} WHERE ({})", sql, rls_pred);
-        }
+        append_rls_where(&mut sql, &rls_pred);
     }
 
-    let final_sql = if (dialect == "postgres" || dialect == "any") && sql.contains('?') {
-        format_postgres_placeholders(&sql)
-    } else if dialect == "oracle" && sql.contains('?') {
-        format_oracle_placeholders(&sql)
-    } else {
-        sql
-    };
+    let final_sql = format_sql_placeholders_for_dialect(&sql, dialect);
 
     let result = engine
         .execute(&final_sql, &values)
@@ -2296,8 +2111,7 @@ pub async fn delete_row_by_id(
         ))
         .await;
     }
-    axiom_cache::CacheEngine::invalidate_prefix(&format!("qc:{}:", db_name));
-    axiom_cache::CacheEngine::invalidate_prefix("qc:");
+    invalidate_query_cache();
 
     Ok(axum::Json(serde_json::json!({
         "success": true,
@@ -2357,11 +2171,7 @@ pub async fn update_rows(
 
     if let Some(rls_pred) = PolicyEngine::get_rls_predicate(&auth, &db_name, &table_name, "UPDATE")
     {
-        if sql.contains(" WHERE ") {
-            sql = format!("{} AND ({})", sql, rls_pred);
-        } else {
-            sql = format!("{} WHERE ({})", sql, rls_pred);
-        }
+        append_rls_where(&mut sql, &rls_pred);
     }
 
     if sql.is_empty() || sql.ends_with("WHERE ") || sql.contains("SET  WHERE") {
@@ -2375,8 +2185,7 @@ pub async fn update_rows(
     let (result, _) =
         QueryExecutionPipeline::run_query(&db_name, &sql, values, &auth, &db_cfg).await?;
 
-    axiom_cache::CacheEngine::invalidate_prefix(&format!("qc:{}:", db_name));
-    axiom_cache::CacheEngine::invalidate_prefix("qc:");
+    invalidate_query_cache();
 
     Ok(axum::Json(serde_json::json!({
         "success": true,
@@ -2422,11 +2231,7 @@ pub async fn delete_rows(
 
     if let Some(rls_pred) = PolicyEngine::get_rls_predicate(&auth, &db_name, &table_name, "DELETE")
     {
-        if sql.contains(" WHERE ") {
-            sql = format!("{} AND ({})", sql, rls_pred);
-        } else {
-            sql = format!("{} WHERE ({})", sql, rls_pred);
-        }
+        append_rls_where(&mut sql, &rls_pred);
     }
 
     if sql.ends_with("WHERE ") {
@@ -2440,8 +2245,7 @@ pub async fn delete_rows(
     let (result, _) =
         QueryExecutionPipeline::run_query(&db_name, &sql, values, &auth, &db_cfg).await?;
 
-    axiom_cache::CacheEngine::invalidate_prefix(&format!("qc:{}:", db_name));
-    axiom_cache::CacheEngine::invalidate_prefix("qc:");
+    invalidate_query_cache();
 
     Ok(axum::Json(serde_json::json!({
         "success": true,

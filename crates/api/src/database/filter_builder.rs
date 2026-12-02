@@ -154,10 +154,18 @@ pub fn quote_ident_dialect(ident: &str, dialect: &str) -> String {
 ///  - Returns `(clause_string, values_vector)`. If filter is empty, clause_string is empty.
 ///  - Guarantees: All identifiers sanitized via `sanitize_ident`; all values returned separately for parameterized execution.
 pub fn build_where_clause(filter: &HashMap<String, Value>) -> (String, Vec<Value>) {
-    build_where_clause_inner(filter.iter())
+    build_where_clause_with_dialect(filter.iter(), None)
 }
 
-fn build_where_clause_inner<'a, I>(filter: I) -> (String, Vec<Value>)
+/// Dialect-aware variant of `build_where_clause` that quotes identifiers according to the target SQL dialect.
+pub fn build_where_clause_dialect(
+    filter: &HashMap<String, Value>,
+    dialect: &str,
+) -> (String, Vec<Value>) {
+    build_where_clause_with_dialect(filter.iter(), Some(dialect))
+}
+
+fn build_where_clause_with_dialect<'a, I>(filter: I, dialect: Option<&str>) -> (String, Vec<Value>)
 where
     I: Iterator<Item = (&'a String, &'a Value)>,
 {
@@ -171,7 +179,8 @@ where
                 let mut sub_clauses = Vec::new();
                 for sub_filter in arr {
                     if let Some(obj) = sub_filter.as_object() {
-                        let (sub_clause, mut sub_vals) = build_where_clause_inner(obj.iter());
+                        let (sub_clause, mut sub_vals) =
+                            build_where_clause_with_dialect(obj.iter(), dialect);
                         if !sub_clause.is_empty() {
                             sub_clauses.push(format!("({})", sub_clause));
                             values.append(&mut sub_vals);
@@ -183,10 +192,21 @@ where
                 }
             }
         } else {
-            let clean_col = sanitize_ident(col);
-            if clean_col.is_empty() {
-                continue;
-            }
+            let clean_col = match dialect {
+                Some(d) => {
+                    if sanitize_ident(col).is_empty() {
+                        continue;
+                    }
+                    quote_ident_dialect(col, d)
+                }
+                None => {
+                    let s = sanitize_ident(col).into_owned();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    s
+                }
+            };
             if let Some(obj) = criteria.as_object() {
                 for (op, val) in obj {
                     let norm_op = op.strip_prefix('$').unwrap_or(op.as_str());
@@ -269,11 +289,10 @@ where
                                 }
                             }
                         }
-                        _ => {} // Ignore unsupported operators
+                        _ => {}
                     }
                 }
             } else {
-                // Exact equality
                 parts.push(format!("{} = ?", clean_col));
                 values.push(criteria.clone());
             }
@@ -370,138 +389,6 @@ pub fn construct_delete(table: &str, filter: &HashMap<String, Value>) -> (String
         where_clause
     );
     (sql, values)
-}
-
-/// Dialect-aware variant of `build_where_clause` that quotes identifiers according to the target SQL dialect.
-pub fn build_where_clause_dialect(
-    filter: &HashMap<String, Value>,
-    dialect: &str,
-) -> (String, Vec<Value>) {
-    build_where_clause_dialect_inner(filter.iter(), dialect)
-}
-
-fn build_where_clause_dialect_inner<'a, I>(filter: I, dialect: &str) -> (String, Vec<Value>)
-where
-    I: Iterator<Item = (&'a String, &'a Value)>,
-{
-    let mut parts = Vec::new();
-    let mut values = Vec::new();
-
-    for (col, criteria) in filter {
-        if col == "$or" || col == "$and" {
-            let connector = if col == "$or" { " OR " } else { " AND " };
-            if let Some(arr) = criteria.as_array() {
-                let mut sub_clauses = Vec::new();
-                for sub_filter in arr {
-                    if let Some(obj) = sub_filter.as_object() {
-                        let (sub_clause, mut sub_vals) =
-                            build_where_clause_dialect_inner(obj.iter(), dialect);
-                        if !sub_clause.is_empty() {
-                            sub_clauses.push(format!("({})", sub_clause));
-                            values.append(&mut sub_vals);
-                        }
-                    }
-                }
-                if !sub_clauses.is_empty() {
-                    parts.push(format!("({})", sub_clauses.join(connector)));
-                }
-            }
-        } else {
-            let quoted_col = quote_ident_dialect(col, dialect);
-            if sanitize_ident(col).is_empty() {
-                continue;
-            }
-            if let Some(obj) = criteria.as_object() {
-                for (op, val) in obj {
-                    let norm_op = op.strip_prefix('$').unwrap_or(op.as_str());
-                    match norm_op {
-                        "eq" => {
-                            parts.push(format!("{} = ?", quoted_col));
-                            values.push(val.clone());
-                        }
-                        "ne" | "neq" => {
-                            parts.push(format!("{} != ?", quoted_col));
-                            values.push(val.clone());
-                        }
-                        "gt" => {
-                            parts.push(format!("{} > ?", quoted_col));
-                            values.push(val.clone());
-                        }
-                        "gte" => {
-                            parts.push(format!("{} >= ?", quoted_col));
-                            values.push(val.clone());
-                        }
-                        "lt" => {
-                            parts.push(format!("{} < ?", quoted_col));
-                            values.push(val.clone());
-                        }
-                        "lte" => {
-                            parts.push(format!("{} <= ?", quoted_col));
-                            values.push(val.clone());
-                        }
-                        "like" => {
-                            parts.push(format!("{} LIKE ?", quoted_col));
-                            values.push(val.clone());
-                        }
-                        "ilike" => {
-                            parts.push(format!("LOWER({}) LIKE LOWER(?)", quoted_col));
-                            values.push(val.clone());
-                        }
-                        "in" | "nin" => {
-                            if let Some(arr) = val.as_array() {
-                                if arr.is_empty() {
-                                    if norm_op == "in" {
-                                        parts.push("1 = 0".to_string());
-                                    } else {
-                                        parts.push("1 = 1".to_string());
-                                    }
-                                } else {
-                                    let sql_op = if norm_op == "in" { "IN" } else { "NOT IN" };
-                                    let placeholders = vec!["?"; arr.len()].join(", ");
-                                    parts.push(format!(
-                                        "{} {} ({})",
-                                        quoted_col, sql_op, placeholders
-                                    ));
-                                    for item in arr {
-                                        values.push(item.clone());
-                                    }
-                                }
-                            }
-                        }
-                        "null" | "is_null" => {
-                            if val.as_bool().unwrap_or(true) {
-                                parts.push(format!("{} IS NULL", quoted_col));
-                            } else {
-                                parts.push(format!("{} IS NOT NULL", quoted_col));
-                            }
-                        }
-                        "not_null" | "is_not_null" => {
-                            if val.as_bool().unwrap_or(true) {
-                                parts.push(format!("{} IS NOT NULL", quoted_col));
-                            } else {
-                                parts.push(format!("{} IS NULL", quoted_col));
-                            }
-                        }
-                        "between" => {
-                            if let Some(arr) = val.as_array() {
-                                if arr.len() == 2 {
-                                    parts.push(format!("{} BETWEEN ? AND ?", quoted_col));
-                                    values.push(arr[0].clone());
-                                    values.push(arr[1].clone());
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            } else {
-                parts.push(format!("{} = ?", quoted_col));
-                values.push(criteria.clone());
-            }
-        }
-    }
-
-    (parts.join(" AND "), values)
 }
 
 /// Dialect-aware variant of `construct_update` with quoted table and column identifiers.
