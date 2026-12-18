@@ -23,6 +23,7 @@ fn handle_version_flag(args: &[String]) -> bool {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let args: Vec<String> = std::env::args().collect();
     if handle_version_flag(&args) {
