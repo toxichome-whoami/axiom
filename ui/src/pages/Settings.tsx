@@ -843,10 +843,6 @@ export function Settings() {
           <h1 className="text-[16px] font-medium text-white tracking-tight">
             Settings
           </h1>
-          <p className="text-[13px] text-[#8c8c8c] mt-0.5">
-            Gateway runtime environment, API endpoints, and operational
-            configuration
-          </p>
         </div>
         <div className="flex items-center gap-2">
           <button
@@ -927,7 +923,7 @@ export function Settings() {
                   <Skeleton className="h-7 w-20" />
                 ) : (
                   <div className="text-[22px] font-semibold text-white tracking-[-0.02em] leading-tight">
-                    v{statusData?.version || "0.1.29"}
+                    v{statusData?.version || "0.1.30"}
                   </div>
                 )}
               </div>

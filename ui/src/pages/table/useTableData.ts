@@ -36,8 +36,16 @@ export function useTableData({
       }
       const queryTable = urlParams.get("table");
       if (queryTable) return queryTable;
+      const pathDb = window.location.pathname.startsWith("/system/tables/")
+        ? decodeURIComponent(
+            window.location.pathname.slice("/system/tables/".length).split("/")[0] || "",
+          )
+        : "";
       const db =
-        urlParams.get("db") || localStorage.getItem("axiom_selected_db") || "";
+        pathDb ||
+        urlParams.get("db") ||
+        localStorage.getItem("axiom_selected_db") ||
+        "";
       return (
         (db ? localStorage.getItem(`axiom_selected_table_${db}`) : null) ||
         localStorage.getItem("axiom_selected_table") ||
@@ -349,9 +357,10 @@ export function useTableData({
       }
 
       const url = new URL(window.location.href);
-      let changed = false;
-      if (url.searchParams.get("db") !== selectedDb) {
-        url.searchParams.set("db", selectedDb);
+      const targetPath = `/system/tables/${encodeURIComponent(selectedDb)}`;
+      let changed = url.pathname !== targetPath;
+      if (url.searchParams.has("db")) {
+        url.searchParams.delete("db");
         changed = true;
       }
       if (viewMode === "schema") {
@@ -369,7 +378,7 @@ export function useTableData({
         }
       }
       if (changed) {
-        window.history.replaceState(null, "", url.pathname + url.search);
+        window.history.replaceState(null, "", `${targetPath}${url.search}`);
       }
     } catch {
       // Ignore in restricted environments
@@ -381,7 +390,10 @@ export function useTableData({
     const handlePopState = () => {
       try {
         const urlParams = new URLSearchParams(window.location.search);
-        const queryDb = urlParams.get("db");
+        const pathSeg = window.location.pathname.startsWith("/system/tables/")
+          ? window.location.pathname.slice("/system/tables/".length).split("/")[0]
+          : "";
+        const queryDb = (pathSeg ? decodeURIComponent(pathSeg) : null) || urlParams.get("db");
         const queryTable = urlParams.get("table");
         if (queryDb && queryDb !== selectedDb) {
           setSelectedDb(queryDb);

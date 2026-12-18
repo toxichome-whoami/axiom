@@ -521,10 +521,6 @@ export function Mcp() {
         <h1 className="text-[16px] font-medium text-white tracking-tight">
           MCP Protocol
         </h1>
-        <p className="text-[13px] text-[#8c8c8c] font-normal">
-          Model Context Protocol server for Claude Desktop, Cursor, and AI
-          agents
-        </p>
       </div>
 
       {/* Top Segmented Navigation Tabs */}

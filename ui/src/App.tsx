@@ -163,6 +163,13 @@ export function App() {
       p = "/system/audit";
     if (p === "/mcp") p = "/system/mcp";
 
+    if (p.startsWith("/system/storage/") && p !== "/system/storage/share") {
+      return "/system/storage";
+    }
+    if (p.startsWith("/system/tables/")) {
+      return "/system/tables";
+    }
+
     const validPaths: NavPath[] = [
       "/system",
       "/system/databases",

@@ -73,12 +73,24 @@ import { hasPermission, hasBlobAccess } from "../../api/session";
 /**
  * Recovers persisted storage navigation parameters from URL or localStorage.
  */
+function getNamespaceFromPath(pathname: string): string | null {
+  if (!pathname.startsWith("/system/storage/")) return null;
+  const seg = pathname.slice("/system/storage/".length).split("/")[0];
+  if (!seg || seg === "share") return null;
+  try {
+    return decodeURIComponent(seg);
+  } catch {
+    return seg;
+  }
+}
+
 function getInitialStorageState(): {
   ns: string;
   prefix: string;
   view: StorageViewMode;
 } {
   try {
+    const pathNs = getNamespaceFromPath(window.location.pathname);
     const params = new URLSearchParams(window.location.search);
     const urlNs = params.get("ns");
     const urlPrefix = params.get("prefix");
@@ -90,15 +102,16 @@ function getInitialStorageState(): {
       (localStorage.getItem("axiom_storage_view_mode") as StorageViewMode) ||
       "grid";
 
-    const resolvedNs = urlNs !== null ? urlNs : savedNs;
+    const resolvedNs =
+      pathNs !== null ? pathNs : urlNs !== null ? urlNs : savedNs;
     let resolvedPrefix = "";
     if (urlPrefix !== null) {
       resolvedPrefix = urlPrefix;
-    } else if (urlNs === null) {
-      // Direct navigation without any URL query parameters -> restore persisted location
+    } else if (pathNs === null && urlNs === null) {
+      // Direct navigation without any URL namespace -> restore persisted location
       resolvedPrefix = savedPrefix;
     } else {
-      // URL has ?ns=... but no prefix parameter -> user is at root
+      // URL has /system/storage/<ns> or ?ns=... without prefix parameter -> user is at root
       resolvedPrefix = "";
     }
 
@@ -589,25 +602,20 @@ export function StoragePage() {
         localStorage.setItem("axiom_storage_prefix", prefix);
 
         const params = new URLSearchParams(window.location.search);
-        if (ns) {
-          params.set("ns", ns);
-        } else {
-          params.delete("ns");
-        }
+        params.delete("ns");
         if (prefix) {
           params.set("prefix", prefix);
         } else {
           params.delete("prefix");
         }
 
+        const targetPath = ns
+          ? `/system/storage/${encodeURIComponent(ns)}`
+          : "/system/storage";
         const queryStr = params.toString();
-        const currentSearch = window.location.search
-          ? window.location.search.slice(1)
-          : "";
-        if (queryStr !== currentSearch) {
-          const newUrl = queryStr
-            ? `${window.location.pathname}?${queryStr}`
-            : window.location.pathname;
+        const newUrl = queryStr ? `${targetPath}?${queryStr}` : targetPath;
+        const currentUrl = `${window.location.pathname}${window.location.search}`;
+        if (newUrl !== currentUrl) {
           if (pushHistory) {
             window.history.pushState({ ns, prefix }, "", newUrl);
           } else {
@@ -653,8 +661,10 @@ export function StoragePage() {
             ? event.state.prefix
             : null;
 
+        const pathNs = getNamespaceFromPath(window.location.pathname);
         const urlNs =
           stateNs ||
+          pathNs ||
           params.get("ns") ||
           localStorage.getItem("axiom_storage_namespace") ||
           "";
@@ -663,7 +673,7 @@ export function StoragePage() {
           urlPrefix = statePrefix;
         } else if (params.has("prefix")) {
           urlPrefix = params.get("prefix") || "";
-        } else if (params.has("ns") || stateNs) {
+        } else if (pathNs || params.has("ns") || stateNs) {
           // Explicit namespace in history without prefix -> root
           urlPrefix = "";
         } else {
@@ -765,6 +775,15 @@ export function StoragePage() {
               setActiveNamespace("");
               syncLocation("", "", false);
             }
+          }
+        } else if (activeNs) {
+          try {
+            const nsInfo = await api.getBlobNamespace(activeNs);
+            if (curGen === fetchGenRef.current && nsInfo) {
+              setNamespaces([nsInfo]);
+            }
+          } catch {
+            // Leave namespaces unchanged if fallback fails
           }
         }
 
@@ -2409,7 +2428,7 @@ export function StoragePage() {
           )}
 
           {/* Empty State: No namespaces */}
-          {!isLoading && namespaces.length === 0 && (
+          {!isLoading && namespaces.length === 0 && !activeNamespace && (
             <StorageEmptyState
               type="no-namespaces"
               onCreateNamespace={() => {

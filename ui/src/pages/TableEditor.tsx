@@ -47,12 +47,27 @@ import { useColumnOperations } from "./table/useColumnOperations";
 import { useRowOperations } from "./table/useRowOperations";
 import { useSqlConsole } from "./table/useSqlConsole";
 
+export function getDbFromPath(pathname: string): string | null {
+  if (!pathname.startsWith("/system/tables/")) return null;
+  const seg = pathname.slice("/system/tables/".length).split("/")[0];
+  if (!seg) return null;
+  try {
+    return decodeURIComponent(seg);
+  } catch {
+    return seg;
+  }
+}
+
 export function TableEditor() {
   const [selectedDb, setSelectedDb] = useState<string>(() => {
     try {
+      const pathDb = getDbFromPath(window.location.pathname);
       const urlParams = new URLSearchParams(window.location.search);
       return (
-        urlParams.get("db") || localStorage.getItem("axiom_selected_db") || ""
+        pathDb ||
+        urlParams.get("db") ||
+        localStorage.getItem("axiom_selected_db") ||
+        ""
       );
     } catch {
       return "";

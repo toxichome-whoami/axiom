@@ -864,7 +864,7 @@ export function Databases() {
               window.history.pushState(
                 null,
                 "",
-                `/system/tables?db=${encodeURIComponent(row.alias)}`,
+                `/system/tables/${encodeURIComponent(row.alias)}`,
               );
               window.dispatchEvent(new PopStateEvent("popstate"));
             }}
