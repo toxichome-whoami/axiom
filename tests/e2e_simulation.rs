@@ -110,6 +110,7 @@ fn extract_token(val: &Value) -> String {
 
 #[tokio::test]
 async fn test_full_native_e2e_simulation() {
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let axiom_bin = locate_axiom_binary();
     let sandbox = tempfile::tempdir().expect("Failed to allocate sandbox tempdir");
