@@ -38,7 +38,9 @@ export function useTableData({
       if (queryTable) return queryTable;
       const pathDb = window.location.pathname.startsWith("/system/tables/")
         ? decodeURIComponent(
-            window.location.pathname.slice("/system/tables/".length).split("/")[0] || "",
+            window.location.pathname
+              .slice("/system/tables/".length)
+              .split("/")[0] || "",
           )
         : "";
       const db =
@@ -391,9 +393,12 @@ export function useTableData({
       try {
         const urlParams = new URLSearchParams(window.location.search);
         const pathSeg = window.location.pathname.startsWith("/system/tables/")
-          ? window.location.pathname.slice("/system/tables/".length).split("/")[0]
+          ? window.location.pathname
+              .slice("/system/tables/".length)
+              .split("/")[0]
           : "";
-        const queryDb = (pathSeg ? decodeURIComponent(pathSeg) : null) || urlParams.get("db");
+        const queryDb =
+          (pathSeg ? decodeURIComponent(pathSeg) : null) || urlParams.get("db");
         const queryTable = urlParams.get("table");
         if (queryDb && queryDb !== selectedDb) {
           setSelectedDb(queryDb);
