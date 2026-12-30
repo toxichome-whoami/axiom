@@ -58,6 +58,9 @@ export const CustomSelect = <T extends string>({
       let parent = dropdownRef.current.parentElement;
       while (parent && parent !== document.body) {
         const style = window.getComputedStyle(parent);
+        if (style.position === "fixed") {
+          break;
+        }
         if (
           style.overflowY === "auto" ||
           style.overflowY === "scroll" ||

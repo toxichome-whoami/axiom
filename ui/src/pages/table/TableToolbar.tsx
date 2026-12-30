@@ -515,6 +515,7 @@ export const TableToolbar = React.memo(function TableToolbar({
                       <div className="space-y-2.5">
                         <CustomSelect
                           size="sm"
+                          direction="down"
                           value={filterCol}
                           onChange={setFilterCol}
                           options={[
@@ -528,6 +529,7 @@ export const TableToolbar = React.memo(function TableToolbar({
 
                         <CustomSelect
                           size="sm"
+                          direction="down"
                           value={filterOp}
                           onChange={(v) => setFilterOp(v as any)}
                           options={[
@@ -629,6 +631,7 @@ export const TableToolbar = React.memo(function TableToolbar({
                       <div className="space-y-2.5">
                         <CustomSelect
                           size="sm"
+                          direction="down"
                           value={sortCol}
                           onChange={setSortCol}
                           options={[
