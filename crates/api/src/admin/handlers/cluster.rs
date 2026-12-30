@@ -8,6 +8,14 @@ use axiom_metadata::store::MetadataStore;
 
 use super::check_permission;
 
+static CLUSTER_ADMIN_CLIENT: once_cell::sync::Lazy<reqwest::Client> =
+    once_cell::sync::Lazy::new(|| {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .expect("Failed to initialize cluster admin HTTP client")
+    });
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectPeerRequest {
@@ -104,17 +112,6 @@ pub async fn connect_cluster_peer(
         config.server.port
     );
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(3))
-        .build()
-        .map_err(|e| {
-            AxiomError::new(
-                "CLIENT_INIT_FAILED",
-                &e.to_string(),
-                StatusCode::INTERNAL_SERVER_ERROR,
-            )
-        })?;
-
     let handshake_payload = json!({
         "node_id": my_node_id,
         "moniker": my_moniker,
@@ -124,7 +121,7 @@ pub async fn connect_cluster_peer(
 
     let endpoint = format!("{}/internal/v1/cluster/handshake", target_url);
     let start = std::time::Instant::now();
-    let resp = client
+    let resp = CLUSTER_ADMIN_CLIENT
         .post(&endpoint)
         .json(&handshake_payload)
         .send()
@@ -298,19 +295,8 @@ pub async fn ping_cluster_peer(
     let (node_header, ts_header, nonce_header, sig_header) =
         crate::cluster::signing::sign_outbound_packet(&my_node_id, &cluster_secret, b"");
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(3))
-        .build()
-        .map_err(|e| {
-            AxiomError::new(
-                "CLIENT_INIT_FAILED",
-                &e.to_string(),
-                StatusCode::INTERNAL_SERVER_ERROR,
-            )
-        })?;
-
     let start = std::time::Instant::now();
-    let res = client
+    let res = CLUSTER_ADMIN_CLIENT
         .get(&target_url)
         .header("X-Axiom-Node-Id", node_header)
         .header("X-Axiom-Timestamp", ts_header.to_string())

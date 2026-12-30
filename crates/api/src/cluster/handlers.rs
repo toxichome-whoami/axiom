@@ -111,25 +111,55 @@ pub async fn handle_handshake(Json(req): Json<HandshakeRequest>) -> impl IntoRes
 
 static SEEN_CLUSTER_EVENTS: once_cell::sync::Lazy<dashmap::DashMap<String, i64>> =
     once_cell::sync::Lazy::new(dashmap::DashMap::new);
+static LAST_EVENT_PRUNE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+fn prune_cluster_events_if_due(now_unix: i64) {
+    if SEEN_CLUSTER_EVENTS.len() > 2000 {
+        use std::sync::atomic::Ordering;
+        let last = LAST_EVENT_PRUNE.load(Ordering::Relaxed);
+        if now_unix - last >= 10
+            && LAST_EVENT_PRUNE
+                .compare_exchange(last, now_unix, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            SEEN_CLUSTER_EVENTS.retain(|_, &mut exp| exp > now_unix);
+        }
+    }
+}
+
+/// Evicts expired cluster event deduplication entries (invoked by background maintenance sweep).
+pub fn prune_cluster_events_now() {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    LAST_EVENT_PRUNE.store(now_unix, std::sync::atomic::Ordering::Relaxed);
+    SEEN_CLUSTER_EVENTS.retain(|_, &mut exp| exp > now_unix);
+}
 
 /// Marks an outbound or processed event as seen in the in-memory deduplication registry.
 pub fn mark_cluster_event_seen(event_id: &str, now_unix: i64) {
-    if SEEN_CLUSTER_EVENTS.len() > 2000 {
-        SEEN_CLUSTER_EVENTS.retain(|_, &mut exp| exp > now_unix);
-    }
+    prune_cluster_events_if_due(now_unix);
     SEEN_CLUSTER_EVENTS.insert(event_id.to_string(), now_unix + 600);
 }
 
-/// Checks whether an event ID was previously processed; if not, registers it in memory.
+/// Checks whether an event ID was previously processed; if not, registers it atomically in memory.
 fn check_and_mark_cluster_event(event_id: &str, now_unix: i64) -> bool {
-    if SEEN_CLUSTER_EVENTS.len() > 2000 {
-        SEEN_CLUSTER_EVENTS.retain(|_, &mut exp| exp > now_unix);
+    prune_cluster_events_if_due(now_unix);
+    match SEEN_CLUSTER_EVENTS.entry(event_id.to_string()) {
+        dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+            if *occ.get() > now_unix {
+                true
+            } else {
+                *occ.get_mut() = now_unix + 600;
+                false
+            }
+        }
+        dashmap::mapref::entry::Entry::Vacant(vac) => {
+            vac.insert(now_unix + 600);
+            false
+        }
     }
-    if SEEN_CLUSTER_EVENTS.contains_key(event_id) {
-        return true;
-    }
-    SEEN_CLUSTER_EVENTS.insert(event_id.to_string(), now_unix + 600);
-    false
 }
 
 /// Zero-copy borrowed extractor for internal cluster cryptographic headers.
@@ -373,14 +403,15 @@ pub async fn handle_event(headers: HeaderMap, body: Bytes) -> impl IntoResponse 
 }
 
 /// Metadata catalog synchronization endpoint: returns complete snapshot for peer cross-node introspection.
-pub async fn handle_sync(headers: HeaderMap) -> impl IntoResponse {
+pub async fn handle_sync(headers: HeaderMap) -> axum::response::Response {
     let identity = match MetadataStore::get_or_create_cluster_identity().await {
         Ok(id) => id,
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": e })),
-            );
+            )
+                .into_response();
         }
     };
     let (my_node_id, _moniker, cluster_secret) = identity;
@@ -388,7 +419,7 @@ pub async fn handle_sync(headers: HeaderMap) -> impl IntoResponse {
     let auth = match ClusterAuthHeaders::extract(&headers) {
         Ok(a) => a,
         Err((status, msg)) => {
-            return (status, Json(serde_json::json!({ "error": msg })));
+            return (status, Json(serde_json::json!({ "error": msg }))).into_response();
         }
     };
 
@@ -403,7 +434,8 @@ pub async fn handle_sync(headers: HeaderMap) -> impl IntoResponse {
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": err.to_string() })),
-        );
+        )
+            .into_response();
     }
 
     let snapshot = get_snapshot();
@@ -436,7 +468,7 @@ pub async fn handle_sync(headers: HeaderMap) -> impl IntoResponse {
         .iter()
         .map(|(name, key)| ApiKeyRecord {
             name: name.clone(),
-            secret_hash: key.secret_hash.to_vec(),
+            secret_hash: Vec::new(), // skipped during serialization
             role_name: key.role_name.clone(),
             rate_limit: key.rate_limit_override as i64,
             expires_at: key.expires_at,
@@ -466,7 +498,7 @@ pub async fn handle_sync(headers: HeaderMap) -> impl IntoResponse {
         active_bans,
     };
 
-    (StatusCode::OK, Json(serde_json::json!(payload)))
+    (StatusCode::OK, Json(payload)).into_response()
 }
 
 #[cfg(test)]

@@ -97,7 +97,7 @@ pub async fn start_daemons() {
         }
     }
 
-    // Cache sweep daemon: purges expired entries and expired bans every 60 seconds
+    // Cache sweep daemon: purges expired entries, bans, tickets, cluster nonces/events, and >90d audit logs every 60s
     let cache_sweep_handle = tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
@@ -105,6 +105,20 @@ pub async fn start_daemons() {
             axiom_cache::CacheEngine::sweep_expired().await;
             let _ = axiom_metadata::store::MetadataStore::cleanup_expired_bans().await;
             let _ = axiom_metadata::store::MetadataStore::cleanup_expired_tickets().await;
+            crate::cluster::signing::prune_nonces_now();
+            crate::cluster::handlers::prune_cluster_events_now();
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let _ = axiom_metadata::store::MetadataStore::cleanup_old_cluster_events(
+                now_unix.saturating_sub(7 * 86_400),
+            )
+            .await;
+            let _ = axiom_metadata::store::MetadataStore::cleanup_old_audit_logs(
+                now_unix.saturating_sub(90 * 86_400),
+            )
+            .await;
         }
     });
 

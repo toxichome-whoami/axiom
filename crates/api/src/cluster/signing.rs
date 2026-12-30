@@ -7,12 +7,14 @@
 
 use dashmap::DashMap;
 use once_cell::sync::Lazy;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // ─── Replay Attack Prevention ──────────────────────────────────────────────
 // Stores recently seen nonces mapped to their expiration timestamp (Unix seconds).
 // Any repeated nonce within the replay window is instantly rejected.
 static SEEN_NONCES: Lazy<DashMap<String, i64>> = Lazy::new(DashMap::new);
+static LAST_NONCE_PRUNE: AtomicI64 = AtomicI64::new(0);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ClusterAuthError {
@@ -41,15 +43,14 @@ impl std::fmt::Display for ClusterAuthError {
     }
 }
 
-/// Computes a BLAKE3 keyed hash over canonical packet metadata and payload with zero intermediate allocations.
-/// Format: `node_id:timestamp:nonce:body_blake3_hex`
-pub fn compute_cluster_mac(
+/// Computes a BLAKE3 keyed hash over canonical packet metadata and payload, returning stack `blake3::Hash`.
+fn compute_cluster_mac_raw(
     node_id: &str,
     secret: &str,
     timestamp: i64,
     nonce: &str,
     body: &[u8],
-) -> String {
+) -> blake3::Hash {
     let key_hash = blake3::hash(secret.as_bytes());
     let body_hash_hex = blake3::hash(body).to_hex();
 
@@ -71,7 +72,21 @@ pub fn compute_cluster_mac(
     hasher.update(b":");
     hasher.update(body_hash_hex.as_bytes());
 
-    hasher.finalize().to_hex().to_string()
+    hasher.finalize()
+}
+
+/// Computes a BLAKE3 keyed hash over canonical packet metadata and payload.
+/// Format: `node_id:timestamp:nonce:body_blake3_hex`
+pub fn compute_cluster_mac(
+    node_id: &str,
+    secret: &str,
+    timestamp: i64,
+    nonce: &str,
+    body: &[u8],
+) -> String {
+    compute_cluster_mac_raw(node_id, secret, timestamp, nonce, body)
+        .to_hex()
+        .to_string()
 }
 
 /// Generates headers `(X-Axiom-Node-Id, X-Axiom-Timestamp, X-Axiom-Nonce, X-Axiom-Signature)` for an outbound cluster packet.
@@ -84,7 +99,7 @@ pub fn sign_outbound_packet(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    let nonce = uuid::Uuid::new_v4().to_string().replace('-', "");
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
     let signature = compute_cluster_mac(node_id, secret, now_unix, &nonce, body);
 
     (node_id.to_string(), now_unix, nonce, signature)
@@ -110,7 +125,7 @@ pub fn verify_inbound_packet(
     }
 
     // 2. Verify signature in constant time FIRST before committing nonce state (AXIOM-SEC-001)
-    let expected_mac = compute_cluster_mac(node_id, secret, timestamp, nonce, body);
+    let expected_mac = compute_cluster_mac_raw(node_id, secret, timestamp, nonce, body).to_hex();
     if !constant_time_str_eq(expected_mac.as_str(), provided_signature) {
         return Err(ClusterAuthError::InvalidSignature);
     }
@@ -120,10 +135,13 @@ pub fn verify_inbound_packet(
     if SEEN_NONCES.contains_key(nonce) {
         return Err(ClusterAuthError::ReplayDetected);
     }
-    // Hard-bound capacity to 50,000 to prevent unbounded memory growth
-    if SEEN_NONCES.len() < 50_000 {
-        SEEN_NONCES.insert(nonce.to_string(), now_unix + 60);
+    if SEEN_NONCES.len() >= 50_000 {
+        SEEN_NONCES.retain(|_, &mut exp| exp > now_unix);
+        if SEEN_NONCES.len() >= 50_000 {
+            return Err(ClusterAuthError::ReplayDetected);
+        }
     }
+    SEEN_NONCES.insert(nonce.to_string(), now_unix + 60);
 
     Ok(())
 }
@@ -145,11 +163,28 @@ pub fn constant_time_str_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-/// Evicts expired nonces to bound memory consumption of the replay protection registry.
+/// Evicts expired nonces at most once every 10 seconds to bound hot-path scan cost.
 fn prune_expired_nonces(now_unix: i64) {
     if SEEN_NONCES.len() > 1000 {
-        SEEN_NONCES.retain(|_, &mut exp| exp > now_unix);
+        let last = LAST_NONCE_PRUNE.load(Ordering::Relaxed);
+        if now_unix - last >= 10
+            && LAST_NONCE_PRUNE
+                .compare_exchange(last, now_unix, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            SEEN_NONCES.retain(|_, &mut exp| exp > now_unix);
+        }
     }
+}
+
+/// Evicts expired cluster nonces (invoked by background maintenance sweep).
+pub fn prune_nonces_now() {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    LAST_NONCE_PRUNE.store(now_unix, Ordering::Relaxed);
+    SEEN_NONCES.retain(|_, &mut exp| exp > now_unix);
 }
 
 #[cfg(test)]

@@ -1,8 +1,13 @@
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::RwLock;
 
 use crate::models::*;
 
 use super::{MetadataStore, CLUSTER_IDENTITY_CACHE};
+
+static PEERS_CACHE: once_cell::sync::Lazy<RwLock<Option<Arc<Vec<PeerNodeRecord>>>>> =
+    once_cell::sync::Lazy::new(|| RwLock::new(None));
 
 impl MetadataStore {
     /// Resets the in-memory cluster identity cache (useful for test isolation).
@@ -142,12 +147,24 @@ impl MetadataStore {
         Ok(())
     }
 
-    /// Lists all registered peer nodes in the cluster.
-    pub async fn list_peers() -> Result<Vec<PeerNodeRecord>, String> {
+    /// Returns an `Arc`-shared cached list of peer nodes, querying SQLite only on cache miss.
+    pub async fn list_peers_cached() -> Result<Arc<Vec<PeerNodeRecord>>, String> {
+        {
+            let guard = PEERS_CACHE.read().await;
+            if let Some(ref peers) = *guard {
+                return Ok(Arc::clone(peers));
+            }
+        }
+
+        let mut guard = PEERS_CACHE.write().await;
+        if let Some(ref peers) = *guard {
+            return Ok(Arc::clone(peers));
+        }
+
         let conn = Self::get_conn().await?;
         let mut rows = conn
             .query(
-                "SELECT node_id, moniker, url, shared_secret_hash, status, last_ping_ms, last_seen_at, created_at \
+                "SELECT node_id, moniker, url, status, last_ping_ms, last_seen_at, created_at \
                  FROM cluster_nodes ORDER BY moniker ASC",
                 (),
             )
@@ -159,17 +176,16 @@ impl MetadataStore {
             let node_id: String = row.get(0).map_err(|e| e.to_string())?;
             let moniker: String = row.get(1).map_err(|e| e.to_string())?;
             let url: String = row.get(2).map_err(|e| e.to_string())?;
-            let shared_secret_hash: Vec<u8> = row.get(3).unwrap_or_default();
-            let status: String = row.get(4).map_err(|e| e.to_string())?;
-            let last_ping_ms: i64 = row.get(5).unwrap_or(0);
-            let last_seen_at: i64 = row.get(6).unwrap_or(0);
-            let created_at: i64 = row.get(7).unwrap_or(0);
+            let status: String = row.get(3).map_err(|e| e.to_string())?;
+            let last_ping_ms: i64 = row.get(4).unwrap_or(0);
+            let last_seen_at: i64 = row.get(5).unwrap_or(0);
+            let created_at: i64 = row.get(6).unwrap_or(0);
 
             peers.push(PeerNodeRecord {
                 node_id,
                 moniker,
                 url,
-                shared_secret_hash,
+                shared_secret_hash: Vec::new(),
                 status,
                 last_ping_ms,
                 last_seen_at,
@@ -177,7 +193,15 @@ impl MetadataStore {
             });
         }
 
-        Ok(peers)
+        let arc_peers = Arc::new(peers);
+        *guard = Some(Arc::clone(&arc_peers));
+        Ok(arc_peers)
+    }
+
+    /// Lists all registered peer nodes in the cluster.
+    pub async fn list_peers() -> Result<Vec<PeerNodeRecord>, String> {
+        let cached = Self::list_peers_cached().await?;
+        Ok((*cached).clone())
     }
 
     /// Retrieves a single peer record by node_id.
@@ -239,6 +263,7 @@ impl MetadataStore {
         .await
         .map_err(|e| format!("Failed to upsert peer '{}': {}", peer.node_id, e))?;
 
+        *PEERS_CACHE.write().await = None;
         Ok(())
     }
 
@@ -250,6 +275,7 @@ impl MetadataStore {
             .await
             .map_err(|e| format!("Failed to remove peer '{}': {}", node_id, e))?;
 
+        *PEERS_CACHE.write().await = None;
         Ok(())
     }
 
@@ -272,7 +298,21 @@ impl MetadataStore {
         .await
         .map_err(|e| format!("Failed to update peer status for '{}': {}", node_id, e))?;
 
+        *PEERS_CACHE.write().await = None;
         Ok(())
+    }
+
+    /// Prunes processed cluster_events older than `older_than_unix` seconds.
+    pub async fn cleanup_old_cluster_events(older_than_unix: i64) -> Result<u64, String> {
+        let conn = Self::get_conn().await?;
+        let deleted = conn
+            .execute(
+                "DELETE FROM cluster_events WHERE created_at < ?1",
+                [older_than_unix],
+            )
+            .await
+            .map_err(|e| format!("Failed to prune old cluster_events: {}", e))?;
+        Ok(deleted)
     }
 
     /// Records an ingested cluster event with deduplication.

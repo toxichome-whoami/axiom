@@ -144,24 +144,72 @@ impl MetadataStore {
     // ─── Audit Trail Management ────────────────────────────────────────────
     // Exposes immutable historical records of system modifications for compliance and forensic auditing.
 
-    /// Flushes a batch of queued audit records to SQLite inside a single transaction.
+    /// Flushes a batch of queued audit records to SQLite inside a single transaction using chunked multi-row INSERTs.
     pub(super) async fn flush_audit_batch(buffer: &mut Vec<AuditTask>) {
         if buffer.is_empty() {
             return;
         }
 
-        if let Ok(conn) = Self::get_conn().await {
-            let _ = conn.execute("BEGIN TRANSACTION", ()).await;
-            for task in buffer.drain(..) {
-                let _ = conn.execute(
-                    "INSERT INTO audit_log (timestamp, actor, action, target, details) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    libsql::params![task.timestamp, task.actor, task.action, task.target, task.details],
-                ).await;
+        let conn = match Self::get_conn().await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(
+                    "Dropping {} audit log(s); metadata connection unavailable: {}",
+                    buffer.len(),
+                    e
+                );
+                buffer.clear();
+                return;
             }
-            let _ = conn.execute("COMMIT", ()).await;
-        } else {
-            buffer.clear();
+        };
+
+        if let Err(e) = conn.execute("BEGIN IMMEDIATE", ()).await {
+            tracing::warn!("Failed to begin audit batch transaction: {}", e);
+            return;
         }
+
+        // 5 params per row -> chunks of 64 rows = 320 bind params (well below SQLite's 999 limit)
+        let mut had_err = false;
+        for chunk in buffer.chunks(64) {
+            let mut sql = String::with_capacity(64 + chunk.len() * 18);
+            sql.push_str(
+                "INSERT INTO audit_log (timestamp, actor, action, target, details) VALUES ",
+            );
+            let mut params: Vec<libsql::Value> = Vec::with_capacity(chunk.len() * 5);
+            for (i, task) in chunk.iter().enumerate() {
+                if i > 0 {
+                    sql.push(',');
+                }
+                let base = i * 5;
+                use std::fmt::Write;
+                let _ = write!(
+                    sql,
+                    "(?{},?{},?{},?{},?{})",
+                    base + 1,
+                    base + 2,
+                    base + 3,
+                    base + 4,
+                    base + 5
+                );
+                params.push(libsql::Value::Integer(task.timestamp));
+                params.push(libsql::Value::Text(task.actor.clone()));
+                params.push(libsql::Value::Text(task.action.clone()));
+                params.push(libsql::Value::Text(task.target.clone()));
+                params.push(libsql::Value::Text(task.details.clone()));
+            }
+            if let Err(e) = conn.execute(&sql, libsql::params_from_iter(params)).await {
+                tracing::warn!("Failed to insert audit batch chunk: {}", e);
+                had_err = true;
+                break;
+            }
+        }
+
+        if had_err {
+            let _ = conn.execute("ROLLBACK", ()).await;
+        } else if let Err(e) = conn.execute("COMMIT", ()).await {
+            tracing::warn!("Failed to commit audit batch transaction: {}", e);
+        }
+        buffer.clear();
     }
 
     /// Records an audit log entry via non-blocking asynchronous queue (lock-free on data plane).
@@ -253,8 +301,21 @@ impl MetadataStore {
         before_id: Option<i64>,
         search: Option<&str>,
     ) -> Result<Vec<AuditRecord>, String> {
+        let (records, _) =
+            Self::query_audit_log_cursor_lookahead(limit, offset, before_id, search).await?;
+        Ok(records)
+    }
+
+    /// Keyset/offset audit query fetching `limit + 1` rows to determine `has_more` in a single DB roundtrip.
+    pub async fn query_audit_log_cursor_lookahead(
+        limit: usize,
+        offset: usize,
+        before_id: Option<i64>,
+        search: Option<&str>,
+    ) -> Result<(Vec<AuditRecord>, bool), String> {
         let conn = Self::get_conn().await?;
-        let safe_limit = limit.min(500) as i64;
+        let safe_limit = limit.clamp(1, 500);
+        let query_limit = (safe_limit + 1) as i64;
 
         let mut rows = if let Some(cursor_id) = before_id {
             if let Some(q) = search {
@@ -263,7 +324,7 @@ impl MetadataStore {
                     "SELECT id, timestamp, actor, action, target, details \
                      FROM audit_log WHERE id < ?1 AND (actor LIKE ?2 OR action LIKE ?2 OR target LIKE ?2 OR details LIKE ?2) \
                      ORDER BY id DESC LIMIT ?3",
-                    libsql::params![cursor_id, pattern, safe_limit],
+                    libsql::params![cursor_id, pattern, query_limit],
                 )
                 .await
                 .map_err(|e| format!("Query audit_log failed: {}", e))?
@@ -271,20 +332,20 @@ impl MetadataStore {
                 conn.query(
                     "SELECT id, timestamp, actor, action, target, details \
                      FROM audit_log WHERE id < ?1 ORDER BY id DESC LIMIT ?2",
-                    libsql::params![cursor_id, safe_limit],
+                    libsql::params![cursor_id, query_limit],
                 )
                 .await
                 .map_err(|e| format!("Query audit_log failed: {}", e))?
             }
         } else {
-            let safe_offset = offset as i64;
+            let safe_offset = offset.min(10_000) as i64;
             if let Some(q) = search {
                 let pattern = format!("%{}%", q);
                 conn.query(
                     "SELECT id, timestamp, actor, action, target, details \
                      FROM audit_log WHERE (actor LIKE ?1 OR action LIKE ?1 OR target LIKE ?1 OR details LIKE ?1) \
                      ORDER BY id DESC LIMIT ?2 OFFSET ?3",
-                    libsql::params![pattern, safe_limit, safe_offset],
+                    libsql::params![pattern, query_limit, safe_offset],
                 )
                 .await
                 .map_err(|e| format!("Query audit_log failed: {}", e))?
@@ -292,14 +353,14 @@ impl MetadataStore {
                 conn.query(
                     "SELECT id, timestamp, actor, action, target, details \
                      FROM audit_log ORDER BY id DESC LIMIT ?1 OFFSET ?2",
-                    libsql::params![safe_limit, safe_offset],
+                    libsql::params![query_limit, safe_offset],
                 )
                 .await
                 .map_err(|e| format!("Query audit_log failed: {}", e))?
             }
         };
 
-        let mut records = Vec::new();
+        let mut records = Vec::with_capacity(safe_limit + 1);
         while let Ok(Some(row)) = rows.next().await {
             let id: i64 = row.get(0).map_err(|e| e.to_string())?;
             let timestamp: i64 = row.get(1).unwrap_or(0);
@@ -318,7 +379,25 @@ impl MetadataStore {
             });
         }
 
-        Ok(records)
+        let has_more = records.len() > safe_limit;
+        if has_more {
+            records.truncate(safe_limit);
+        }
+
+        Ok((records, has_more))
+    }
+
+    /// Prunes audit log entries older than `older_than_unix` seconds (retention cleanup).
+    pub async fn cleanup_old_audit_logs(older_than_unix: i64) -> Result<u64, String> {
+        let conn = Self::get_conn().await?;
+        let deleted = conn
+            .execute(
+                "DELETE FROM audit_log WHERE timestamp < ?1",
+                [older_than_unix],
+            )
+            .await
+            .map_err(|e| format!("Failed to prune old audit logs: {}", e))?;
+        Ok(deleted)
     }
 
     /// Legacy offset-based query wrapper for audit logs.

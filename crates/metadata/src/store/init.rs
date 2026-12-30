@@ -138,6 +138,8 @@ impl MetadataStore {
                 target TEXT NOT NULL,
                 details TEXT
             );",
+            "CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_log(timestamp DESC, id DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_audit_actor_action ON audit_log(actor, action);",
             "CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
                 username TEXT NOT NULL,

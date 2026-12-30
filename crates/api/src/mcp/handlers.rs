@@ -320,7 +320,64 @@ static STATIC_TOOLS_LIST: std::sync::LazyLock<Value> = std::sync::LazyLock::new(
     json!({ "tools": tools })
 });
 
-fn handle_tools_list(id: Option<Value>, _auth: &AuthContext) -> JsonRpcResponse {
+static EMPTY_ARGS: once_cell::sync::Lazy<serde_json::Map<String, Value>> =
+    once_cell::sync::Lazy::new(serde_json::Map::new);
+
+fn tool_allowed_for_auth(name: &str, auth: &AuthContext) -> bool {
+    if auth.role.as_deref() == Some("admin") {
+        return true;
+    }
+    let has_db = |op: &str| {
+        auth.permissions.iter().any(|p| {
+            !p.database.starts_with("blob:")
+                && p.operations
+                    .iter()
+                    .any(|o| o == "*" || o.eq_ignore_ascii_case(op))
+        })
+    };
+    let has_blob = |op: &str| {
+        auth.permissions.iter().any(|p| {
+            (p.database == "*" || p.database.starts_with("blob:"))
+                && p.operations
+                    .iter()
+                    .any(|o| o == "*" || o.eq_ignore_ascii_case(op))
+        })
+    };
+    match name {
+        "axiom_list_services" | "axiom_list_tables" | "axiom_describe_table" | "axiom_query" => {
+            has_db("SELECT")
+        }
+        "axiom_insert" => has_db("INSERT"),
+        "axiom_update" => has_db("UPDATE"),
+        "axiom_delete" => has_db("DELETE"),
+        "axiom_raw_sql" => !auth.permissions.is_empty(),
+        "axiom_list_blob_namespaces"
+        | "axiom_list_blobs"
+        | "axiom_get_blob_metadata"
+        | "axiom_read_blob"
+        | "axiom_create_download_ticket" => has_blob("READ"),
+        "axiom_write_blob" => has_blob("WRITE"),
+        "axiom_delete_blob" => has_blob("DELETE"),
+        _ => true,
+    }
+}
+
+fn handle_tools_list(id: Option<Value>, auth: &AuthContext) -> JsonRpcResponse {
+    if auth.role.as_deref() == Some("admin") || auth.permissions.is_empty() {
+        return JsonRpcResponse::success(id, STATIC_TOOLS_LIST.clone());
+    }
+    if let Some(tools) = STATIC_TOOLS_LIST.get("tools").and_then(|t| t.as_array()) {
+        let filtered: Vec<Value> = tools
+            .iter()
+            .filter(|t| {
+                t.get("name")
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|name| tool_allowed_for_auth(name, auth))
+            })
+            .cloned()
+            .collect();
+        return JsonRpcResponse::success(id, json!({ "tools": filtered }));
+    }
     JsonRpcResponse::success(id, STATIC_TOOLS_LIST.clone())
 }
 
@@ -331,7 +388,18 @@ async fn handle_tools_call(
     params: Option<Value>,
     auth: &AuthContext,
 ) -> JsonRpcResponse {
-    let params_obj = match params.and_then(|p| p.as_object().cloned()) {
+    let params_val = match params {
+        Some(p) => p,
+        None => {
+            return JsonRpcResponse::error(
+                id,
+                -32602,
+                "Invalid params: missing parameters object",
+                None,
+            );
+        }
+    };
+    let params_obj = match params_val.as_object() {
         Some(p) => p,
         None => {
             return JsonRpcResponse::error(
@@ -358,38 +426,37 @@ async fn handle_tools_call(
     let arguments = params_obj
         .get("arguments")
         .and_then(|a| a.as_object())
-        .cloned()
-        .unwrap_or_default();
+        .unwrap_or(&EMPTY_ARGS);
 
     // Map both prefixed (axiom_*) and unprefixed tool calls seamlessly
     let result = match tool_name {
         "axiom_list_services" | "list_services" | "axiom_list_databases" | "list_databases" => {
             exec_list_services(auth).await
         }
-        "axiom_list_tables" | "list_tables" => exec_list_tables(auth, &arguments).await,
-        "axiom_describe_table" | "describe_table" => exec_describe_table(auth, &arguments).await,
-        "axiom_query" | "query" => exec_query(auth, &arguments).await,
-        "axiom_insert" | "insert" => exec_insert(auth, &arguments).await,
-        "axiom_update" | "update" => exec_update(auth, &arguments).await,
-        "axiom_delete" | "delete" => exec_delete(auth, &arguments).await,
-        "axiom_raw_sql" | "raw_sql" => exec_raw_sql(auth, &arguments).await,
+        "axiom_list_tables" | "list_tables" => exec_list_tables(auth, arguments).await,
+        "axiom_describe_table" | "describe_table" => exec_describe_table(auth, arguments).await,
+        "axiom_query" | "query" => exec_query(auth, arguments).await,
+        "axiom_insert" | "insert" => exec_insert(auth, arguments).await,
+        "axiom_update" | "update" => exec_update(auth, arguments).await,
+        "axiom_delete" | "delete" => exec_delete(auth, arguments).await,
+        "axiom_raw_sql" | "raw_sql" => exec_raw_sql(auth, arguments).await,
         "axiom_list_blob_namespaces"
         | "list_blob_namespaces"
         | "axiom_list_namespaces"
         | "list_namespaces" => exec_list_blob_namespaces(auth).await,
-        "axiom_list_blobs" | "list_blobs" => exec_list_blobs(auth, &arguments).await,
+        "axiom_list_blobs" | "list_blobs" => exec_list_blobs(auth, arguments).await,
         "axiom_get_blob_metadata" | "get_blob_metadata" | "head_blob" | "axiom_head_blob" => {
-            exec_get_blob_metadata(auth, &arguments).await
+            exec_get_blob_metadata(auth, arguments).await
         }
-        "axiom_read_blob" | "read_blob" => exec_read_blob(auth, &arguments).await,
+        "axiom_read_blob" | "read_blob" => exec_read_blob(auth, arguments).await,
         "axiom_write_blob" | "write_blob" | "put_blob" | "axiom_put_blob" => {
-            exec_write_blob(auth, &arguments).await
+            exec_write_blob(auth, arguments).await
         }
-        "axiom_delete_blob" | "delete_blob" => exec_delete_blob(auth, &arguments).await,
+        "axiom_delete_blob" | "delete_blob" => exec_delete_blob(auth, arguments).await,
         "axiom_create_download_ticket"
         | "create_download_ticket"
         | "generate_download_ticket"
-        | "axiom_generate_blob_ticket" => exec_create_download_ticket(auth, &arguments).await,
+        | "axiom_generate_blob_ticket" => exec_create_download_ticket(auth, arguments).await,
         _ => Err(format!("Unknown tool: '{}'", tool_name)),
     };
 
@@ -444,34 +511,40 @@ async fn exec_list_services(auth: &AuthContext) -> Result<Value, String> {
     sorted_aliases.sort();
 
     let authorized_dbs = PolicyEngine::filter_databases(auth, &sorted_aliases);
-    let mut services = Vec::new();
 
-    for name in &authorized_dbs {
-        let (engine_str, mode_str) = if let Some(snap_db) = snapshot.databases.get(name) {
-            (snap_db.engine.clone(), "readwrite".to_string())
-        } else {
-            continue;
-        };
-
-        let mut status = "down";
-        let mut tables_count = 0;
-        if let Some(engine) = DatabasePoolManager::get_engine(name).await {
-            if engine.health_check().await {
-                status = "connected";
-                if let Ok(count) = engine.count_tables().await {
-                    tables_count = count;
+    let futures = authorized_dbs.into_iter().filter_map(|name| {
+        let engine_str = snapshot.databases.get(&name)?.engine.clone();
+        Some(async move {
+            let mut status = "down";
+            let mut tables_count = 0;
+            if let Some(engine) = DatabasePoolManager::get_engine(&name).await {
+                let healthy =
+                    tokio::time::timeout(std::time::Duration::from_secs(3), engine.health_check())
+                        .await
+                        .unwrap_or(false);
+                if healthy {
+                    status = "connected";
+                    if let Ok(Ok(count)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        engine.count_tables(),
+                    )
+                    .await
+                    {
+                        tables_count = count;
+                    }
                 }
             }
-        }
+            json!({
+                "service": name,
+                "engine": engine_str,
+                "mode": "readwrite",
+                "status": status,
+                "tables_count": tables_count,
+            })
+        })
+    });
 
-        services.push(json!({
-            "service": name,
-            "engine": engine_str,
-            "mode": mode_str,
-            "status": status,
-            "tables_count": tables_count,
-        }));
-    }
+    let services = futures::future::join_all(futures).await;
 
     Ok(json!({ "services": services }))
 }
@@ -534,10 +607,14 @@ async fn exec_describe_table(
         .await
         .ok_or_else(|| format!("Database service '{}' not found", db))?;
 
-    let columns = engine
-        .describe_table(table)
-        .await
-        .map_err(|e| format!("Failed to describe table: {}", e))?;
+    let columns =
+        match crate::database::handlers::get_cached_table_columns(&engine, db, table).await {
+            Some(cols) => cols.as_ref().clone(),
+            None => engine
+                .describe_table(table)
+                .await
+                .map_err(|e| format!("Failed to describe table: {}", e))?,
+        };
     let foreign_keys = engine.get_foreign_keys(table).await.unwrap_or_default();
 
     Ok(json!({
@@ -661,15 +738,23 @@ async fn exec_insert(
     let rows_to_insert: Vec<HashMap<String, Value>> =
         if let Some(arr) = args.get("rows").and_then(|v| v.as_array()) {
             arr.iter()
-                .filter_map(|r| serde_json::from_value(r.clone()).ok())
-                .collect()
+                .enumerate()
+                .map(|(idx, r)| {
+                    serde_json::from_value::<HashMap<String, Value>>(r.clone())
+                        .map_err(|e| format!("Invalid row object at rows[{}]: {}", idx, e))
+                })
+                .collect::<Result<Vec<_>, _>>()?
         } else if let Some(single) = args.get("row").and_then(|v| v.as_object()) {
             vec![single.iter().map(|(k, v)| (k.clone(), v.clone())).collect()]
         } else if let Some(data_val) = args.get("data") {
             if let Some(arr) = data_val.as_array() {
                 arr.iter()
-                    .filter_map(|r| serde_json::from_value(r.clone()).ok())
-                    .collect()
+                    .enumerate()
+                    .map(|(idx, r)| {
+                        serde_json::from_value::<HashMap<String, Value>>(r.clone())
+                            .map_err(|e| format!("Invalid row object at data[{}]: {}", idx, e))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
             } else if let Some(single) = data_val.as_object() {
                 vec![single.iter().map(|(k, v)| (k.clone(), v.clone())).collect()]
             } else if let Some(s) = data_val.as_str() {
@@ -842,7 +927,10 @@ async fn exec_raw_sql(
 ///  - Idempotent: Yes.
 async fn exec_list_blob_namespaces(auth: &AuthContext) -> Result<Value, String> {
     let engine = crate::blobs::get_blob_engine().map_err(|e| e.to_string())?;
-    let all_namespaces = engine.list_namespaces().map_err(|e| e.to_string())?;
+    let all_namespaces = tokio::task::spawn_blocking(move || engine.list_namespaces())
+        .await
+        .map_err(|e| format!("Task join error: {}", e))?
+        .map_err(|e| e.to_string())?;
     let authorized = PolicyEngine::filter_blob_namespaces(auth, &all_namespaces);
 
     Ok(json!({
@@ -877,9 +965,20 @@ async fn exec_list_blobs(
     PolicyEngine::evaluate_blob(auth, ns, check_key, "READ").map_err(|e| e.to_string())?;
 
     let engine = crate::blobs::get_blob_engine().map_err(|e| e.to_string())?;
-    let list_res = engine
-        .list(ns, prefix, cursor, limit)
-        .map_err(|e| e.to_string())?;
+    let ns_owned = ns.to_string();
+    let prefix_owned = prefix.map(|s| s.to_string());
+    let cursor_owned = cursor.map(|s| s.to_string());
+    let list_res = tokio::task::spawn_blocking(move || {
+        engine.list(
+            &ns_owned,
+            prefix_owned.as_deref(),
+            cursor_owned.as_deref(),
+            limit,
+        )
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
+    .map_err(|e| e.to_string())?;
 
     Ok(json!({
         "namespace": ns,
@@ -910,7 +1009,12 @@ async fn exec_get_blob_metadata(
     PolicyEngine::evaluate_blob(auth, ns, key, "READ").map_err(|e| e.to_string())?;
 
     let engine = crate::blobs::get_blob_engine().map_err(|e| e.to_string())?;
-    let meta = engine.head(ns, key).map_err(|e| e.to_string())?;
+    let ns_owned = ns.to_string();
+    let key_owned = key.to_string();
+    let meta = tokio::task::spawn_blocking(move || engine.head(&ns_owned, &key_owned))
+        .await
+        .map_err(|e| format!("Task join error: {}", e))?
+        .map_err(|e| e.to_string())?;
 
     Ok(json!({
         "namespace": ns,
@@ -953,13 +1057,19 @@ async fn exec_read_blob(
             return Err("Safety guardrail: requested max_bytes exceeds 20MB limit. Use 'axiom_create_download_ticket' for larger objects.".to_string());
         }
         Some(mb) => mb,
-        None => 5 * 1024 * 1024,
+        None => 256 * 1024,
     };
 
     PolicyEngine::evaluate_blob(auth, ns, key, "READ").map_err(|e| e.to_string())?;
 
     let engine = crate::blobs::get_blob_engine().map_err(|e| e.to_string())?;
-    let meta = engine.head(ns, key).map_err(|e| e.to_string())?;
+    let ns_owned = ns.to_string();
+    let key_owned = key.to_string();
+    let engine_head = engine.clone();
+    let meta = tokio::task::spawn_blocking(move || engine_head.head(&ns_owned, &key_owned))
+        .await
+        .map_err(|e| format!("Task join error: {}", e))?
+        .map_err(|e| e.to_string())?;
 
     // Safety guardrail: prevent multi-GB disk files from exhausting LLM context buffers or agent RAM
     if meta.size > max_bytes {

@@ -247,26 +247,24 @@ pub async fn get_audit_log(
     check_permission(&auth, "audit.view").await?;
 
     let limit = query.limit.unwrap_or(50).clamp(1, 500);
-    let offset = query.offset.unwrap_or(0);
+    let offset = query.offset.unwrap_or(0).min(10_000);
     let before_id = query.cursor.or(query.before_id);
     let search_term = query.search.as_deref().filter(|s| !s.trim().is_empty());
 
-    let logs = MetadataStore::query_audit_log_cursor(limit, offset, before_id, search_term)
-        .await
-        .map_err(|e| {
-            AxiomError::new("AUDIT_QUERY_FAILED", &e, StatusCode::INTERNAL_SERVER_ERROR)
-        })?;
+    let (logs, lookahead_more) =
+        MetadataStore::query_audit_log_cursor_lookahead(limit, offset, before_id, search_term)
+            .await
+            .map_err(|e| {
+                AxiomError::new("AUDIT_QUERY_FAILED", &e, StatusCode::INTERNAL_SERVER_ERROR)
+            })?;
 
     let (total, has_more) = if before_id.is_some() {
-        // Fast-path: In cursor pagination, has_more is determined by window saturation without full-table COUNT(*) scan
-        let more = logs.len() == limit;
-        (0i64, more)
+        (0i64, lookahead_more)
     } else {
         let count = MetadataStore::count_audit_log(search_term)
             .await
             .unwrap_or(0);
-        let more = offset + logs.len() < count as usize;
-        (count, more)
+        (count, lookahead_more)
     };
 
     let next_cursor = if has_more {

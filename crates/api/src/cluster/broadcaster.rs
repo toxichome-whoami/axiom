@@ -108,7 +108,7 @@ impl ClusterBroadcaster {
         };
         let (my_node_id, _moniker, cluster_secret) = identity;
 
-        let peers = match MetadataStore::list_peers().await {
+        let peers = match MetadataStore::list_peers_cached().await {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!("Failed to query peers for cluster broadcast: {}", e);
@@ -125,7 +125,7 @@ impl ClusterBroadcaster {
             .unwrap_or_default()
             .as_secs() as i64;
 
-        let event_id = format!("evt_{}", uuid::Uuid::new_v4().to_string().replace('-', ""));
+        let event_id = format!("evt_{}", uuid::Uuid::new_v4().simple());
 
         // Mark in-memory deduplication so reflection never re-executes
         crate::cluster::handlers::mark_cluster_event_seen(&event_id, now_unix);
@@ -154,11 +154,11 @@ impl ClusterBroadcaster {
         });
 
         let body_bytes = match serde_json::to_vec(&packet) {
-            Ok(b) => b,
+            Ok(b) => bytes::Bytes::from(b),
             Err(_) => return,
         };
 
-        for peer in peers {
+        for peer in peers.iter() {
             if peer.status == "unreachable" {
                 continue;
             }
@@ -217,7 +217,7 @@ impl ClusterBroadcaster {
         loop {
             interval.tick().await;
 
-            let peers = match MetadataStore::list_peers().await {
+            let peers = match MetadataStore::list_peers_cached().await {
                 Ok(p) => p,
                 Err(_) => continue,
             };
@@ -231,10 +231,16 @@ impl ClusterBroadcaster {
                 Err(_) => continue,
             };
             let (my_node_id, _moniker, cluster_secret) = identity;
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
 
-            for peer in peers {
+            for peer in peers.iter() {
                 let peer_url = peer.url.clone();
                 let peer_node_id = peer.node_id.clone();
+                let prev_status = peer.status.clone();
+                let prev_seen = peer.last_seen_at;
                 let my_id = my_node_id.clone();
                 let secret = cluster_secret.clone();
 
@@ -257,24 +263,19 @@ impl ClusterBroadcaster {
                         .await;
 
                     let latency_ms = start.elapsed().as_millis() as i64;
+                    let next_status = match res {
+                        Ok(resp) if resp.status().is_success() => "connected",
+                        _ => "unreachable",
+                    };
 
-                    match res {
-                        Ok(resp) if resp.status().is_success() => {
-                            let _ = MetadataStore::update_peer_status(
-                                &peer_node_id,
-                                "connected",
-                                latency_ms,
-                            )
-                            .await;
-                        }
-                        _ => {
-                            let _ = MetadataStore::update_peer_status(
-                                &peer_node_id,
-                                "unreachable",
-                                latency_ms,
-                            )
-                            .await;
-                        }
+                    // Persist to SQLite only when status changes or every 5 minutes for latency refresh
+                    if prev_status != next_status || now_unix.saturating_sub(prev_seen) >= 300 {
+                        let _ = MetadataStore::update_peer_status(
+                            &peer_node_id,
+                            next_status,
+                            latency_ms,
+                        )
+                        .await;
                     }
                 });
             }
