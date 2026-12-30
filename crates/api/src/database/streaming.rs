@@ -6,7 +6,7 @@
  * preventing volumetric OOM when exporting ultra-large result sets.
  */
 
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use futures::stream::Stream;
 use serde_json::Value;
 use std::io;
@@ -29,8 +29,7 @@ pub fn stream_ndjson_rows_shared(
             while *idx < rows.len() {
                 let row = &rows[*idx];
                 *idx += 1;
-                if let Ok(serialized) = serde_json::to_vec(row) {
-                    buf.extend_from_slice(&serialized);
+                if serde_json::to_writer((&mut *buf).writer(), row).is_ok() {
                     buf.extend_from_slice(b"\n");
                 }
                 if buf.len() >= STREAM_CHUNK_SIZE {
@@ -55,6 +54,53 @@ pub fn stream_ndjson_rows(
     rows: Vec<Value>,
 ) -> impl Stream<Item = Result<Bytes, io::Error>> + Send + 'static {
     stream_ndjson_rows_shared(Arc::new(rows))
+}
+
+/// Streams rows directly from a lazy `BoxStream` into bounded 128 KiB NDJSON chunks.
+pub fn stream_ndjson_from_row_stream(
+    row_stream: futures::stream::BoxStream<'static, Result<Value, axiom_db::EngineError>>,
+) -> impl Stream<Item = Result<Bytes, io::Error>> + Send + 'static {
+    use futures::StreamExt;
+    futures::stream::unfold(
+        (
+            row_stream,
+            BytesMut::with_capacity(STREAM_CHUNK_SIZE),
+            false,
+        ),
+        |mut state| async move {
+            let (ref mut stream, ref mut buf, ref mut done) = state;
+            if *done {
+                return None;
+            }
+            buf.clear();
+
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(row) => {
+                        if serde_json::to_writer((&mut *buf).writer(), &row).is_ok() {
+                            buf.extend_from_slice(b"\n");
+                        }
+                        if buf.len() >= STREAM_CHUNK_SIZE {
+                            let chunk = buf.split().freeze();
+                            return Some((Ok(chunk), state));
+                        }
+                    }
+                    Err(e) => {
+                        *done = true;
+                        return Some((Err(io::Error::other(e.to_string())), state));
+                    }
+                }
+            }
+
+            *done = true;
+            if !buf.is_empty() {
+                let chunk = buf.split().freeze();
+                Some((Ok(chunk), state))
+            } else {
+                None
+            }
+        },
+    )
 }
 
 /// Streams database rows inside the standard Axiom JSON response envelope from an Arc-wrapped vector without cloning.
@@ -114,8 +160,8 @@ pub fn stream_json_array_envelope_shared(
                             state.first_row = false;
                         }
 
-                        if let Ok(row_bytes) = serde_json::to_vec(row) {
-                            state.buf.extend_from_slice(&row_bytes);
+                        if serde_json::to_writer((&mut state.buf).writer(), row).is_err() {
+                            state.buf.extend_from_slice(b"null");
                         }
 
                         if state.buf.len() >= STREAM_CHUNK_SIZE {
@@ -132,18 +178,12 @@ pub fn stream_json_array_envelope_shared(
                     }
                 }
                 StreamStage::Footer => {
+                    let pag_bytes = serde_json::to_vec(&state.pagination).ok();
+                    let pag_slice = pag_bytes.as_deref().unwrap_or(b"null");
                     state.buf.extend_from_slice(b"],\"pagination\":");
-                    if let Ok(pag_bytes) = serde_json::to_vec(&state.pagination) {
-                        state.buf.extend_from_slice(&pag_bytes);
-                    } else {
-                        state.buf.extend_from_slice(b"null");
-                    }
+                    state.buf.extend_from_slice(pag_slice);
                     state.buf.extend_from_slice(b"},\"pagination\":");
-                    if let Ok(pag_bytes) = serde_json::to_vec(&state.pagination) {
-                        state.buf.extend_from_slice(&pag_bytes);
-                    } else {
-                        state.buf.extend_from_slice(b"null");
-                    }
+                    state.buf.extend_from_slice(pag_slice);
                     state.buf.extend_from_slice(b",\"error\":null}");
                     state.stage = StreamStage::Done;
 

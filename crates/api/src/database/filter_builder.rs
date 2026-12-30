@@ -137,10 +137,9 @@ pub fn sanitize_ident(ident: &str) -> std::borrow::Cow<'_, str> {
 /// Wraps an identifier with dialect-specific quotes to safely handle SQL reserved keywords and case sensitivity.
 pub fn quote_ident_dialect(ident: &str, dialect: &str) -> String {
     let clean = sanitize_ident(ident);
-    let d = dialect.to_lowercase();
-    if d.contains("mysql") || d.contains("mariadb") {
+    if dialect.eq_ignore_ascii_case("mysql") || dialect.eq_ignore_ascii_case("mariadb") {
         format!("`{}`", clean.replace('`', "``"))
-    } else if d.contains("mssql") || d.contains("sqlserver") {
+    } else if dialect.eq_ignore_ascii_case("mssql") || dialect.eq_ignore_ascii_case("sqlserver") {
         format!("[{}]", clean.replace(']', "]]"))
     } else {
         // PostgreSQL, SQLite, LibSQL, ClickHouse, Generic

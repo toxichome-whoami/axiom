@@ -11,7 +11,6 @@ use serde_json::Value;
 use std::sync::Arc;
 use tiberius::{Client, Config, Query};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 use crate::engines::base::{
@@ -67,20 +66,96 @@ impl MsSqlColKind {
     }
 }
 
+struct MssqlPool {
+    config: Config,
+    idle: std::sync::Mutex<Vec<Client<Compat<TcpStream>>>>,
+    permits: Arc<tokio::sync::Semaphore>,
+    connect_timeout: std::time::Duration,
+}
+
+impl MssqlPool {
+    async fn open_client(config: &Config) -> Result<Client<Compat<TcpStream>>, EngineError> {
+        let tcp = TcpStream::connect(config.get_addr())
+            .await
+            .map_err(|e| EngineError::Connection(e.to_string()))?;
+        tcp.set_nodelay(true)
+            .map_err(|e| EngineError::Connection(e.to_string()))?;
+        Client::connect(config.clone(), tcp.compat_write())
+            .await
+            .map_err(|e| EngineError::Connection(e.to_string()))
+    }
+
+    async fn acquire(&self) -> Result<PooledMssqlClient<'_>, EngineError> {
+        let permit =
+            tokio::time::timeout(self.connect_timeout, self.permits.clone().acquire_owned())
+                .await
+                .map_err(|_| {
+                    EngineError::Connection("MSSQL connection pool acquire timeout".into())
+                })?
+                .map_err(|_| EngineError::Connection("MSSQL connection pool closed".into()))?;
+
+        let existing = self.idle.lock().ok().and_then(|mut v| v.pop());
+        let client = match existing {
+            Some(c) => c,
+            None => Self::open_client(&self.config).await?,
+        };
+
+        Ok(PooledMssqlClient {
+            pool: self,
+            client: Some(client),
+            _permit: permit,
+        })
+    }
+}
+
+struct PooledMssqlClient<'a> {
+    pool: &'a MssqlPool,
+    client: Option<Client<Compat<TcpStream>>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl std::ops::Deref for PooledMssqlClient<'_> {
+    type Target = Client<Compat<TcpStream>>;
+    fn deref(&self) -> &Self::Target {
+        self.client.as_ref().expect("PooledMssqlClient taken")
+    }
+}
+
+impl std::ops::DerefMut for PooledMssqlClient<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.client.as_mut().expect("PooledMssqlClient taken")
+    }
+}
+
+impl Drop for PooledMssqlClient<'_> {
+    fn drop(&mut self) {
+        if let Some(c) = self.client.take() {
+            if let Ok(mut idle) = self.pool.idle.lock() {
+                idle.push(c);
+            }
+        }
+    }
+}
+
 pub struct MssqlDatabaseEngine {
     config: DatabaseDefConfig,
-    client: Option<Arc<Mutex<Client<Compat<TcpStream>>>>>,
+    pool: Option<Arc<MssqlPool>>,
 }
 
 impl MssqlDatabaseEngine {
     /// Instantiates an uninitialized MssqlDatabaseEngine.
     /// CONTRACT:
-    ///  - Connection is None until `connect()` is awaited.
+    ///  - Pool is None until `connect()` is awaited.
     pub fn new(config: DatabaseDefConfig) -> Self {
-        Self {
-            config,
-            client: None,
-        }
+        Self { config, pool: None }
+    }
+
+    async fn acquire_client(&self) -> Result<PooledMssqlClient<'_>, EngineError> {
+        let pool = self
+            .pool
+            .as_ref()
+            .ok_or_else(|| EngineError::Connection("Not connected".into()))?;
+        pool.acquire().await
     }
 }
 
@@ -100,16 +175,18 @@ impl DatabaseEngine for MssqlDatabaseEngine {
         };
         let config = Config::from_jdbc_string(&jdbc_url)
             .map_err(|e| EngineError::Connection(e.to_string()))?;
-        let tcp = TcpStream::connect(config.get_addr())
-            .await
-            .map_err(|e| EngineError::Connection(e.to_string()))?;
-        tcp.set_nodelay(true)
-            .map_err(|e| EngineError::Connection(e.to_string()))?;
 
-        let client = Client::connect(config, tcp.compat_write())
-            .await
-            .map_err(|e| EngineError::Connection(e.to_string()))?;
-        self.client = Some(Arc::new(Mutex::new(client)));
+        let max_conns = (self.config.pool_max as usize).clamp(1, 32);
+        let connect_timeout =
+            std::time::Duration::from_secs((self.config.connection_timeout as u64).max(1));
+        let initial = MssqlPool::open_client(&config).await?;
+
+        self.pool = Some(Arc::new(MssqlPool {
+            config,
+            idle: std::sync::Mutex::new(vec![initial]),
+            permits: Arc::new(tokio::sync::Semaphore::new(max_conns)),
+            connect_timeout,
+        }));
 
         Ok(())
     }
@@ -119,10 +196,14 @@ impl DatabaseEngine for MssqlDatabaseEngine {
     }
 
     async fn health_check(&self) -> bool {
-        if let Some(client) = &self.client {
-            let mut guard = client.lock().await;
-            let ok = guard.query("SELECT 1", &[]).await.is_ok();
-            ok
+        if let Ok(mut client) = self.acquire_client().await {
+            if client.query("SELECT 1", &[]).await.is_ok() {
+                true
+            } else {
+                // Drop broken socket so next acquire opens a fresh connection
+                client.client.take();
+                false
+            }
         } else {
             false
         }
@@ -133,11 +214,7 @@ impl DatabaseEngine for MssqlDatabaseEngine {
         cursor: Option<String>,
         limit: usize,
     ) -> Result<Vec<TableInfo>, EngineError> {
-        let client_arc = self
-            .client
-            .as_ref()
-            .ok_or_else(|| EngineError::Connection("Not connected".into()))?;
-        let mut client = client_arc.lock().await;
+        let mut client = self.acquire_client().await?;
 
         let mut query_str = "SELECT t.TABLE_NAME as table_name, COALESCE(SUM(p.rows), 0) as row_count_estimate FROM INFORMATION_SCHEMA.TABLES t LEFT JOIN sys.tables st ON st.name = t.TABLE_NAME LEFT JOIN sys.partitions p ON st.object_id = p.object_id AND p.index_id IN (0, 1) WHERE t.TABLE_TYPE = 'BASE TABLE'".to_string();
 
@@ -184,11 +261,7 @@ impl DatabaseEngine for MssqlDatabaseEngine {
     }
 
     async fn count_tables(&self) -> Result<i64, EngineError> {
-        let client_arc = self
-            .client
-            .as_ref()
-            .ok_or_else(|| EngineError::Connection("Not connected".into()))?;
-        let mut client = client_arc.lock().await;
+        let mut client = self.acquire_client().await?;
         let stream = client
             .query("SELECT COUNT(*) as count FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE'", &[])
             .await
@@ -210,11 +283,7 @@ impl DatabaseEngine for MssqlDatabaseEngine {
     }
 
     async fn describe_table(&self, table: &str) -> Result<Vec<ColumnInfo>, EngineError> {
-        let client_arc = self
-            .client
-            .as_ref()
-            .ok_or_else(|| EngineError::Connection("Not connected".into()))?;
-        let mut client = client_arc.lock().await;
+        let mut client = self.acquire_client().await?;
 
         let mut query = tiberius::Query::new("
             SELECT 
@@ -270,11 +339,7 @@ impl DatabaseEngine for MssqlDatabaseEngine {
     }
 
     async fn get_foreign_keys(&self, table: &str) -> Result<Vec<ForeignKeyInfo>, EngineError> {
-        let client_arc = self
-            .client
-            .as_ref()
-            .ok_or_else(|| EngineError::Connection("Not connected".into()))?;
-        let mut client = client_arc.lock().await;
+        let mut client = self.acquire_client().await?;
 
         let mut query = tiberius::Query::new("
             SELECT col1.name as column_name, tab2.name as referenced_table_name, col2.name as referenced_column_name
@@ -325,11 +390,7 @@ impl DatabaseEngine for MssqlDatabaseEngine {
         sql: &str,
         params: &[serde_json::Value],
     ) -> Result<QueryResult, EngineError> {
-        let client_arc = self
-            .client
-            .as_ref()
-            .ok_or_else(|| EngineError::Connection("Not connected".into()))?;
-        let mut client = client_arc.lock().await;
+        let mut client = self.acquire_client().await?;
 
         let first_word = sql.split_whitespace().next().unwrap_or("").to_uppercase();
         let is_mutation = matches!(
@@ -430,141 +491,155 @@ impl DatabaseEngine for MssqlDatabaseEngine {
             });
         }
 
-        let stream = query
+        let mut stream = query
             .query(&mut *client)
-            .await
-            .map_err(|e| EngineError::Execution(e.to_string()))?;
-        let rows = stream
-            .into_first_result()
             .await
             .map_err(|e| EngineError::Execution(e.to_string()))?;
 
         let mut column_names = Vec::new();
         let mut column_kinds = Vec::new();
         let mut result_rows = Vec::new();
-
-        if let Some(first) = rows.first() {
-            for col in first.columns() {
-                column_names.push(col.name().to_string());
-                column_kinds.push(MsSqlColKind::from_column_type(col.column_type()));
-            }
-        }
-
         let mut truncated = false;
-        for row in rows {
-            if result_rows.len() >= axiom_core::DEFAULT_MAX_QUERY_ROWS {
-                truncated = true;
-                break;
+        let mut saw_first_meta = false;
+
+        use futures::StreamExt;
+        while let Some(item) = stream.next().await {
+            let item = item.map_err(|e| EngineError::Execution(e.to_string()))?;
+            match item {
+                tiberius::QueryItem::Metadata(meta) => {
+                    if saw_first_meta {
+                        break;
+                    }
+                    saw_first_meta = true;
+                    for col in meta.columns() {
+                        column_names.push(col.name().to_string());
+                        column_kinds.push(MsSqlColKind::from_column_type(col.column_type()));
+                    }
+                }
+                tiberius::QueryItem::Row(row) => {
+                    if result_rows.len() >= axiom_core::DEFAULT_MAX_QUERY_ROWS {
+                        truncated = true;
+                        break;
+                    }
+                    if column_names.is_empty() {
+                        for col in row.columns() {
+                            column_names.push(col.name().to_string());
+                            column_kinds.push(MsSqlColKind::from_column_type(col.column_type()));
+                        }
+                    }
+                    let mut json_obj = serde_json::Map::with_capacity(column_names.len());
+                    for (idx, name) in column_names.iter().enumerate() {
+                        let val = match column_kinds
+                            .get(idx)
+                            .copied()
+                            .unwrap_or(MsSqlColKind::Fallback)
+                        {
+                            MsSqlColKind::String => {
+                                if let Ok(Some(s)) = row.try_get::<&str, _>(idx) {
+                                    if (s.starts_with('{') && s.ends_with('}'))
+                                        || (s.starts_with('[') && s.ends_with(']'))
+                                    {
+                                        serde_json::from_str::<Value>(s)
+                                            .unwrap_or_else(|_| Value::String(s.to_string()))
+                                    } else {
+                                        Value::String(s.to_string())
+                                    }
+                                } else {
+                                    Value::Null
+                                }
+                            }
+                            MsSqlColKind::Int64 => {
+                                if let Ok(Some(i)) = row.try_get::<i64, _>(idx) {
+                                    Value::Number(i.into())
+                                } else {
+                                    Value::Null
+                                }
+                            }
+                            MsSqlColKind::Int32 => {
+                                if let Ok(Some(i)) = row.try_get::<i32, _>(idx) {
+                                    Value::Number(i.into())
+                                } else {
+                                    Value::Null
+                                }
+                            }
+                            MsSqlColKind::Int16 => {
+                                if let Ok(Some(i)) = row.try_get::<i16, _>(idx) {
+                                    Value::Number(i.into())
+                                } else {
+                                    Value::Null
+                                }
+                            }
+                            MsSqlColKind::Float64 => {
+                                if let Ok(Some(f)) = row.try_get::<f64, _>(idx) {
+                                    serde_json::Number::from_f64(f)
+                                        .map(Value::Number)
+                                        .unwrap_or(Value::Null)
+                                } else {
+                                    Value::Null
+                                }
+                            }
+                            MsSqlColKind::Float32 => {
+                                if let Ok(Some(f)) = row.try_get::<f32, _>(idx) {
+                                    serde_json::Number::from_f64(f as f64)
+                                        .map(Value::Number)
+                                        .unwrap_or(Value::Null)
+                                } else {
+                                    Value::Null
+                                }
+                            }
+                            MsSqlColKind::Numeric => {
+                                if let Ok(Some(dec)) = row.try_get::<rust_decimal::Decimal, _>(idx)
+                                {
+                                    if let Ok(num) = dec.to_string().parse::<serde_json::Number>() {
+                                        Value::Number(num)
+                                    } else {
+                                        Value::String(dec.to_string())
+                                    }
+                                } else if let Ok(Some(f)) = row.try_get::<f64, _>(idx) {
+                                    serde_json::Number::from_f64(f)
+                                        .map(Value::Number)
+                                        .unwrap_or(Value::Null)
+                                } else {
+                                    Value::Null
+                                }
+                            }
+                            MsSqlColKind::Bool => {
+                                if let Ok(Some(b)) = row.try_get::<bool, _>(idx) {
+                                    Value::Bool(b)
+                                } else {
+                                    Value::Null
+                                }
+                            }
+                            MsSqlColKind::Fallback => {
+                                if let Ok(Some(dec)) = row.try_get::<rust_decimal::Decimal, _>(idx)
+                                {
+                                    if let Ok(num) = dec.to_string().parse::<serde_json::Number>() {
+                                        Value::Number(num)
+                                    } else {
+                                        Value::String(dec.to_string())
+                                    }
+                                } else if let Ok(Some(s)) = row.try_get::<&str, _>(idx) {
+                                    Value::String(s.to_string())
+                                } else if let Ok(Some(i)) = row.try_get::<i64, _>(idx) {
+                                    Value::Number(i.into())
+                                } else if let Ok(Some(i)) = row.try_get::<i32, _>(idx) {
+                                    Value::Number(i.into())
+                                } else if let Ok(Some(f)) = row.try_get::<f64, _>(idx) {
+                                    serde_json::Number::from_f64(f)
+                                        .map(Value::Number)
+                                        .unwrap_or(Value::Null)
+                                } else if let Ok(Some(b)) = row.try_get::<bool, _>(idx) {
+                                    Value::Bool(b)
+                                } else {
+                                    Value::Null
+                                }
+                            }
+                        };
+                        json_obj.insert(name.clone(), val);
+                    }
+                    result_rows.push(Value::Object(json_obj));
+                }
             }
-            let mut json_obj = serde_json::Map::with_capacity(column_names.len());
-            for (idx, name) in column_names.iter().enumerate() {
-                let val = match column_kinds
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(MsSqlColKind::Fallback)
-                {
-                    MsSqlColKind::String => {
-                        if let Ok(Some(s)) = row.try_get::<&str, _>(idx) {
-                            if (s.starts_with('{') && s.ends_with('}'))
-                                || (s.starts_with('[') && s.ends_with(']'))
-                            {
-                                serde_json::from_str::<Value>(s)
-                                    .unwrap_or_else(|_| Value::String(s.to_string()))
-                            } else {
-                                Value::String(s.to_string())
-                            }
-                        } else {
-                            Value::Null
-                        }
-                    }
-                    MsSqlColKind::Int64 => {
-                        if let Ok(Some(i)) = row.try_get::<i64, _>(idx) {
-                            Value::Number(i.into())
-                        } else {
-                            Value::Null
-                        }
-                    }
-                    MsSqlColKind::Int32 => {
-                        if let Ok(Some(i)) = row.try_get::<i32, _>(idx) {
-                            Value::Number(i.into())
-                        } else {
-                            Value::Null
-                        }
-                    }
-                    MsSqlColKind::Int16 => {
-                        if let Ok(Some(i)) = row.try_get::<i16, _>(idx) {
-                            Value::Number(i.into())
-                        } else {
-                            Value::Null
-                        }
-                    }
-                    MsSqlColKind::Float64 => {
-                        if let Ok(Some(f)) = row.try_get::<f64, _>(idx) {
-                            serde_json::Number::from_f64(f)
-                                .map(Value::Number)
-                                .unwrap_or(Value::Null)
-                        } else {
-                            Value::Null
-                        }
-                    }
-                    MsSqlColKind::Float32 => {
-                        if let Ok(Some(f)) = row.try_get::<f32, _>(idx) {
-                            serde_json::Number::from_f64(f as f64)
-                                .map(Value::Number)
-                                .unwrap_or(Value::Null)
-                        } else {
-                            Value::Null
-                        }
-                    }
-                    MsSqlColKind::Numeric => {
-                        if let Ok(Some(dec)) = row.try_get::<rust_decimal::Decimal, _>(idx) {
-                            if let Ok(num) = dec.to_string().parse::<serde_json::Number>() {
-                                Value::Number(num)
-                            } else {
-                                Value::String(dec.to_string())
-                            }
-                        } else if let Ok(Some(f)) = row.try_get::<f64, _>(idx) {
-                            serde_json::Number::from_f64(f)
-                                .map(Value::Number)
-                                .unwrap_or(Value::Null)
-                        } else {
-                            Value::Null
-                        }
-                    }
-                    MsSqlColKind::Bool => {
-                        if let Ok(Some(b)) = row.try_get::<bool, _>(idx) {
-                            Value::Bool(b)
-                        } else {
-                            Value::Null
-                        }
-                    }
-                    MsSqlColKind::Fallback => {
-                        if let Ok(Some(dec)) = row.try_get::<rust_decimal::Decimal, _>(idx) {
-                            if let Ok(num) = dec.to_string().parse::<serde_json::Number>() {
-                                Value::Number(num)
-                            } else {
-                                Value::String(dec.to_string())
-                            }
-                        } else if let Ok(Some(s)) = row.try_get::<&str, _>(idx) {
-                            Value::String(s.to_string())
-                        } else if let Ok(Some(i)) = row.try_get::<i64, _>(idx) {
-                            Value::Number(i.into())
-                        } else if let Ok(Some(i)) = row.try_get::<i32, _>(idx) {
-                            Value::Number(i.into())
-                        } else if let Ok(Some(f)) = row.try_get::<f64, _>(idx) {
-                            serde_json::Number::from_f64(f)
-                                .map(Value::Number)
-                                .unwrap_or(Value::Null)
-                        } else if let Ok(Some(b)) = row.try_get::<bool, _>(idx) {
-                            Value::Bool(b)
-                        } else {
-                            Value::Null
-                        }
-                    }
-                };
-                json_obj.insert(name.clone(), val);
-            }
-            result_rows.push(Value::Object(json_obj));
         }
 
         let next_cursor = if truncated {
@@ -588,11 +663,7 @@ impl DatabaseEngine for MssqlDatabaseEngine {
     }
 
     async fn add_column(&self, table: &str, req: &CreateColumnRequest) -> Result<(), EngineError> {
-        let client_arc = self
-            .client
-            .as_ref()
-            .ok_or_else(|| EngineError::Connection("Not connected".into()))?;
-        let mut client = client_arc.lock().await;
+        let mut client = self.acquire_client().await?;
 
         let col_name_clean: String = req
             .name
@@ -694,43 +765,42 @@ pub fn format_mssql_placeholders(sql: &str) -> String {
     let mut in_line_comment = false;
     let mut in_block_comment = false;
 
-    let chars: Vec<char> = sql.chars().collect();
-    let len = chars.len();
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
     let mut i = 0;
 
     while i < len {
-        let c = chars[i];
-        let next_c = if i + 1 < len {
-            Some(chars[i + 1])
-        } else {
-            None
-        };
+        let b = bytes[i];
+        let next_b = bytes.get(i + 1).copied();
 
         if in_line_comment {
-            out.push(c);
-            if c == '\n' {
+            let ch = sql[i..].chars().next().unwrap();
+            out.push(ch);
+            if b == b'\n' {
                 in_line_comment = false;
             }
-            i += 1;
+            i += ch.len_utf8();
             continue;
         }
 
         if in_block_comment {
-            out.push(c);
-            if c == '*' && next_c == Some('/') {
-                out.push('/');
+            if b == b'*' && next_b == Some(b'/') {
+                out.push_str("*/");
                 i += 2;
                 in_block_comment = false;
                 continue;
             }
-            i += 1;
+            let ch = sql[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
             continue;
         }
 
         if in_single_quote {
-            out.push(c);
-            if c == '\'' {
-                if next_c == Some('\'') {
+            let ch = sql[i..].chars().next().unwrap();
+            out.push(ch);
+            if b == b'\'' {
+                if next_b == Some(b'\'') {
                     out.push('\'');
                     i += 2;
                     continue;
@@ -738,74 +808,75 @@ pub fn format_mssql_placeholders(sql: &str) -> String {
                     in_single_quote = false;
                 }
             }
-            i += 1;
+            i += ch.len_utf8();
             continue;
         }
 
         if in_bracket {
-            out.push(c);
-            if c == ']' {
+            let ch = sql[i..].chars().next().unwrap();
+            out.push(ch);
+            if b == b']' {
                 in_bracket = false;
             }
-            i += 1;
+            i += ch.len_utf8();
             continue;
         }
 
         if in_double_quote {
-            out.push(c);
-            if c == '"' {
+            let ch = sql[i..].chars().next().unwrap();
+            out.push(ch);
+            if b == b'"' {
                 in_double_quote = false;
             }
-            i += 1;
+            i += ch.len_utf8();
             continue;
         }
 
-        if c == '-' && next_c == Some('-') {
-            out.push('-');
-            out.push('-');
+        if b == b'-' && next_b == Some(b'-') {
+            out.push_str("--");
             i += 2;
             in_line_comment = true;
             continue;
         }
 
-        if c == '/' && next_c == Some('*') {
-            out.push('/');
-            out.push('*');
+        if b == b'/' && next_b == Some(b'*') {
+            out.push_str("/*");
             i += 2;
             in_block_comment = true;
             continue;
         }
 
-        if c == '\'' {
-            out.push(c);
+        if b == b'\'' {
+            out.push('\'');
             in_single_quote = true;
             i += 1;
             continue;
         }
 
-        if c == '[' {
-            out.push(c);
+        if b == b'[' {
+            out.push('[');
             in_bracket = true;
             i += 1;
             continue;
         }
 
-        if c == '"' {
-            out.push(c);
+        if b == b'"' {
+            out.push('"');
             in_double_quote = true;
             i += 1;
             continue;
         }
 
-        if c == '?' {
+        if b == b'?' {
             let _ = write!(out, "@P{}", param_idx);
             param_idx += 1;
             i += 1;
             continue;
         }
 
-        out.push(c);
-        i += 1;
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
 
     out

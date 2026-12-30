@@ -107,12 +107,19 @@ pub async fn get_cached_table_columns(
     if let Ok(cols) = engine.describe_table(table_name).await {
         const MAX_SCHEMA_ENTRIES: usize = 1024;
         if SCHEMA_CATALOG.len() >= MAX_SCHEMA_ENTRIES {
-            let stale_keys: Vec<String> = SCHEMA_CATALOG
+            let mut stale_keys: Vec<String> = SCHEMA_CATALOG
                 .iter()
                 .filter(|entry| entry.value().1 <= now)
                 .take(128)
                 .map(|e| e.key().clone())
                 .collect();
+            if stale_keys.is_empty() {
+                stale_keys = SCHEMA_CATALOG
+                    .iter()
+                    .take(128)
+                    .map(|e| e.key().clone())
+                    .collect();
+            }
             for k in stale_keys {
                 SCHEMA_CATALOG.remove(&k);
             }
@@ -129,6 +136,8 @@ pub async fn get_cached_table_columns(
 pub fn invalidate_table_schema(db_name: &str, table_name: &str) {
     let key = format!("{}:{}", db_name, table_name);
     SCHEMA_CATALOG.remove(&key);
+    let prep_prefix = format!("{}:{}:", db_name, table_name);
+    POINT_LOOKUP_PREPARED_CACHE.retain(|k, _| !k.starts_with(&prep_prefix));
 }
 
 /// Flushes all in-memory AST query plans and cached table schema definitions.
@@ -593,9 +602,9 @@ fn resolve_pk_col_and_value(
     (pk_col, val)
 }
 
-/// Invalidates cached query results after a mutation.
-fn invalidate_query_cache() {
-    axiom_cache::CacheEngine::invalidate_prefix("qc:");
+/// Invalidates cached query results for a single database after a mutation.
+fn invalidate_query_cache(db_name: &str) {
+    axiom_cache::CacheEngine::invalidate_prefix(&format!("qc:{}:", db_name));
 }
 
 /// Groups rows by sorted column key sets and builds parameterized multi-row INSERT statements.
@@ -644,20 +653,28 @@ pub(crate) fn build_batch_insert_statements(
             .collect();
         let cols_str = quoted_cols.join(", ");
         let placeholders_row = format!("({})", vec!["?"; keys.len()].join(", "));
-        let values_clause = vec![placeholders_row.as_str(); grp_rows.len()].join(", ");
+        let max_params = match dialect {
+            "mssql" | "sqlserver" => 2000usize,
+            "sqlite" | "libsql" => 900usize,
+            _ => 30_000usize,
+        };
+        let chunk_rows = (max_params / keys.len()).max(1);
 
-        let mut all_params = Vec::with_capacity(keys.len() * grp_rows.len());
-        for row in grp_rows {
-            for k in &keys {
-                all_params.push(row.get(k).cloned().unwrap_or(Value::Null));
+        for chunk in grp_rows.chunks(chunk_rows) {
+            let values_clause = vec![placeholders_row.as_str(); chunk.len()].join(", ");
+            let mut all_params = Vec::with_capacity(keys.len() * chunk.len());
+            for row in chunk {
+                for k in &keys {
+                    all_params.push(row.get(k).cloned().unwrap_or(Value::Null));
+                }
             }
-        }
 
-        let sql = format!(
-            "INSERT INTO {} ({}) VALUES {}",
-            quoted_table, cols_str, values_clause
-        );
-        statements.push((sql, all_params));
+            let sql = format!(
+                "INSERT INTO {} ({}) VALUES {}",
+                quoted_table, cols_str, values_clause
+            );
+            statements.push((sql, all_params));
+        }
     }
 
     statements
@@ -753,9 +770,7 @@ impl QueryExecutionPipeline {
             h.update(sql.as_bytes());
             if !params.is_empty() {
                 h.update(b":");
-                if let Ok(p_str) = serde_json::to_string(&params) {
-                    h.update(p_str.as_bytes());
-                }
+                let _ = serde_json::to_writer(&mut h, &params);
             }
             Some(format!("qc:{}:{}", db_name, h.finalize().to_hex()))
         } else {
@@ -1062,7 +1077,15 @@ impl QueryExecutionPipeline {
 
         // Result cache lookup: only reached after PolicyEngine::evaluate passes above.
         // WHY deferred: permission revocations must take effect immediately, not after TTL.
+        struct InFlightGuard<'a>(&'a str);
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                IN_FLIGHT_QUERIES.remove(self.0);
+            }
+        }
+
         let mut in_flight_tx = None;
+        let mut _in_flight_guard: Option<InFlightGuard<'_>> = None;
         if !is_mutation {
             if let Some(ref key) = cache_key {
                 // 1. Check L1/L2 cache first
@@ -1096,6 +1119,7 @@ impl QueryExecutionPipeline {
                         let (tx, _) = tokio::sync::broadcast::channel(1);
                         vac.insert(tx.clone());
                         in_flight_tx = Some(tx);
+                        _in_flight_guard = Some(InFlightGuard(key.as_str()));
                     }
                 }
 
@@ -1152,7 +1176,6 @@ impl QueryExecutionPipeline {
                 }
                 if is_mutation {
                     axiom_cache::CacheEngine::invalidate_prefix(&format!("qc:{}:", db_name));
-                    axiom_cache::CacheEngine::invalidate_prefix("qc:");
                 }
                 if res.truncated == Some(true) {
                     tracing::warn!(
@@ -1231,12 +1254,10 @@ impl QueryExecutionPipeline {
         };
 
         // Complete Single-Flight by broadcasting to followers and removing entry
-        if let Some(ref key) = cache_key {
-            IN_FLIGHT_QUERIES.remove(key);
-            if let Some(tx) = in_flight_tx {
-                if tx.receiver_count() > 0 {
-                    let _ = tx.send(outcome.clone());
-                }
+        drop(_in_flight_guard);
+        if let Some(tx) = in_flight_tx {
+            if tx.receiver_count() > 0 {
+                let _ = tx.send(outcome.clone());
             }
         }
 
@@ -1414,7 +1435,7 @@ pub async fn insert_rows(
         total_affected = total_affected.saturating_add(result.affected_rows.unwrap_or(0));
     }
 
-    invalidate_query_cache();
+    invalidate_query_cache(&db_name);
 
     Ok(axum::Json(serde_json::json!({
         "success": true,
@@ -1631,7 +1652,29 @@ pub async fn fetch_rows(
     }
 
     let quoted_table = crate::database::filter_builder::quote_ident_dialect(&table_name, dialect);
+    let select_list = match params
+        .fields
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let cols: Vec<String> = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|c| !crate::database::filter_builder::sanitize_ident(c).is_empty())
+                .map(|c| crate::database::filter_builder::quote_ident_dialect(c, dialect))
+                .collect();
+            if cols.is_empty() {
+                "*".to_string()
+            } else {
+                cols.join(", ")
+            }
+        }
+        None => "*".to_string(),
+    };
     let is_mssql = dialect == "mssql" || dialect == "sqlserver";
+    let fetch_limit = limit.saturating_add(1);
     let offset = if params.cursor.is_none() && params.page > 1 {
         (params.page.saturating_sub(1) as i64).saturating_mul(limit as i64)
     } else {
@@ -1644,30 +1687,30 @@ pub async fn fetch_rows(
             order_by_sql
         };
         format!(
-            "SELECT * FROM {} {} {} OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
-            quoted_table, final_where, order, offset, limit
+            "SELECT {} FROM {} {} {} OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
+            select_list, quoted_table, final_where, order, offset, fetch_limit
         )
     } else if order_by_sql.is_empty() {
         if offset > 0 {
             format!(
-                "SELECT * FROM {} {} LIMIT {} OFFSET {}",
-                quoted_table, final_where, limit, offset
+                "SELECT {} FROM {} {} LIMIT {} OFFSET {}",
+                select_list, quoted_table, final_where, fetch_limit, offset
             )
         } else {
             format!(
-                "SELECT * FROM {} {} LIMIT {}",
-                quoted_table, final_where, limit
+                "SELECT {} FROM {} {} LIMIT {}",
+                select_list, quoted_table, final_where, fetch_limit
             )
         }
     } else if offset > 0 {
         format!(
-            "SELECT * FROM {} {} {} LIMIT {} OFFSET {}",
-            quoted_table, final_where, order_by_sql, limit, offset
+            "SELECT {} FROM {} {} {} LIMIT {} OFFSET {}",
+            select_list, quoted_table, final_where, order_by_sql, fetch_limit, offset
         )
     } else {
         format!(
-            "SELECT * FROM {} {} {} LIMIT {}",
-            quoted_table, final_where, order_by_sql, limit
+            "SELECT {} FROM {} {} {} LIMIT {}",
+            select_list, quoted_table, final_where, order_by_sql, fetch_limit
         )
     };
 
@@ -1675,9 +1718,19 @@ pub async fn fetch_rows(
         QueryExecutionPipeline::run_query(&db_name, &sql, values, &auth, &db_cfg).await?;
     let mut result = Arc::try_unwrap(result_arc).unwrap_or_else(|arc| (*arc).clone());
 
+    let has_more = result
+        .rows
+        .as_ref()
+        .is_some_and(|rows| rows.len() > limit as usize);
+    if has_more {
+        if let Some(ref mut rows) = result.rows {
+            rows.truncate(limit as usize);
+        }
+    }
+
     let mut next_cursor = None;
-    if let Some(ref rows) = result.rows {
-        if !rows.is_empty() && rows.len() == limit as usize {
+    if has_more {
+        if let Some(ref rows) = result.rows {
             if let Some(last_row) = rows.last() {
                 if let Some((ref order_col, _)) = order_col_opt {
                     if let Some(val) = last_row.get(order_col.as_str()) {
@@ -1702,7 +1755,7 @@ pub async fn fetch_rows(
 
     let pagination_meta = serde_json::json!({
         "limit": limit,
-        "has_more": next_cursor.is_some(),
+        "has_more": has_more,
         "next_cursor": next_cursor
     });
 
@@ -1908,8 +1961,8 @@ pub async fn fetch_row_by_id(
     let cache_enabled = config.cache.enabled && config.cache.query_cache;
     let cache_key = if cache_enabled {
         Some(format!(
-            "qc:{}:{}:{}:id:{}",
-            auth.api_key_name, db_name, table_name, id
+            "qc:{}:{}:id:{}:{}",
+            db_name, table_name, id, auth.api_key_name
         ))
     } else {
         None
@@ -2071,12 +2124,12 @@ pub async fn update_row_by_id(
     let config = axiom_core::ConfigManager::get();
     if config.cache.enabled && config.cache.query_cache {
         axiom_cache::CacheEngine::delete(&format!(
-            "qc:{}:{}:{}:id:{}",
-            auth.api_key_name, db_name, table_name, id
+            "qc:{}:{}:id:{}:{}",
+            db_name, table_name, id, auth.api_key_name
         ))
         .await;
     }
-    invalidate_query_cache();
+    invalidate_query_cache(&db_name);
 
     Ok(axum::Json(serde_json::json!({
         "success": true,
@@ -2127,12 +2180,12 @@ pub async fn delete_row_by_id(
     let config = axiom_core::ConfigManager::get();
     if config.cache.enabled && config.cache.query_cache {
         axiom_cache::CacheEngine::delete(&format!(
-            "qc:{}:{}:{}:id:{}",
-            auth.api_key_name, db_name, table_name, id
+            "qc:{}:{}:id:{}:{}",
+            db_name, table_name, id, auth.api_key_name
         ))
         .await;
     }
-    invalidate_query_cache();
+    invalidate_query_cache(&db_name);
 
     Ok(axum::Json(serde_json::json!({
         "success": true,
@@ -2206,7 +2259,7 @@ pub async fn update_rows(
     let (result, _) =
         QueryExecutionPipeline::run_query(&db_name, &sql, values, &auth, &db_cfg).await?;
 
-    invalidate_query_cache();
+    invalidate_query_cache(&db_name);
 
     Ok(axum::Json(serde_json::json!({
         "success": true,
@@ -2266,7 +2319,7 @@ pub async fn delete_rows(
     let (result, _) =
         QueryExecutionPipeline::run_query(&db_name, &sql, values, &auth, &db_cfg).await?;
 
-    invalidate_query_cache();
+    invalidate_query_cache(&db_name);
 
     Ok(axum::Json(serde_json::json!({
         "success": true,

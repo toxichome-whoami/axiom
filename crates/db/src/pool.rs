@@ -56,10 +56,11 @@ impl DatabasePoolManager {
         } else {
             default_pool_max
         };
+        let pool_min = (snap_db.pool_min as i32).clamp(0, pool_max);
 
         let db_config = axiom_core::config::schema::DatabaseDefConfig {
             url: snap_db.url.clone(),
-            pool_min: (snap_db.pool_min as i32).max(0),
+            pool_min,
             pool_max,
             connection_timeout: 5,
             idle_timeout: 60,

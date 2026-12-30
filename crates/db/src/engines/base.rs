@@ -80,6 +80,17 @@ pub trait DatabaseEngine: Send + Sync {
     ///  - Idempotent: Depends on query SQL.
     async fn execute(&self, sql: &str, params: &[Value]) -> Result<QueryResult, EngineError>;
 
+    /// Executes a read query and streams rows lazily without buffering the full result set.
+    async fn execute_stream(
+        &self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<futures::stream::BoxStream<'static, Result<Value, EngineError>>, EngineError> {
+        let res = self.execute(sql, params).await?;
+        let rows = res.rows.unwrap_or_default();
+        Ok(Box::pin(futures::stream::iter(rows.into_iter().map(Ok))))
+    }
+
     /// Returns the canonical dialect identifier string (e.g. "postgres", "mysql", "sqlite").
     /// CONTRACT:
     ///  - Returns static dialect string slice.

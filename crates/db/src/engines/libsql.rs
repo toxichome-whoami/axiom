@@ -9,6 +9,7 @@
 use async_trait::async_trait;
 use base64::Engine;
 use libsql::{Builder, Connection, Database};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::engines::base::{
     ColumnInfo, CreateColumnRequest, DatabaseEngine, EngineError, ForeignKeyInfo, QueryResult,
@@ -20,6 +21,8 @@ pub struct LibsqlDatabaseEngine {
     config: DatabaseDefConfig,
     db: Option<Database>,
     conn: Option<Connection>,
+    read_conns: Vec<Connection>,
+    next_read_idx: AtomicUsize,
 }
 
 impl LibsqlDatabaseEngine {
@@ -31,7 +34,19 @@ impl LibsqlDatabaseEngine {
             config,
             db: None,
             conn: None,
+            read_conns: Vec::new(),
+            next_read_idx: AtomicUsize::new(0),
         }
+    }
+
+    fn read_conn(&self) -> Result<&Connection, EngineError> {
+        if !self.read_conns.is_empty() {
+            let idx = self.next_read_idx.fetch_add(1, Ordering::Relaxed) % self.read_conns.len();
+            return Ok(&self.read_conns[idx]);
+        }
+        self.conn
+            .as_ref()
+            .ok_or_else(|| EngineError::Connection("Not connected".into()))
     }
 }
 
@@ -98,8 +113,24 @@ impl DatabaseEngine for LibsqlDatabaseEngine {
             let _ = conn.execute("PRAGMA cache_size = -64000;", ()).await;
         }
 
+        let mut read_conns = Vec::new();
+        if !is_memory {
+            let pool_size = (self.config.pool_max as usize).clamp(1, 16);
+            for _ in 0..pool_size {
+                if let Ok(rc) = db.connect() {
+                    if !is_remote {
+                        let _ = rc.execute("PRAGMA busy_timeout = 5000;", ()).await;
+                        let _ = rc.execute("PRAGMA temp_store = MEMORY;", ()).await;
+                        let _ = rc.execute("PRAGMA cache_size = -64000;", ()).await;
+                    }
+                    read_conns.push(rc);
+                }
+            }
+        }
+
         self.db = Some(db);
         self.conn = Some(conn);
+        self.read_conns = read_conns;
         Ok(())
     }
 
@@ -109,7 +140,7 @@ impl DatabaseEngine for LibsqlDatabaseEngine {
     }
 
     async fn health_check(&self) -> bool {
-        if let Some(conn) = &self.conn {
+        if let Ok(conn) = self.read_conn() {
             conn.query("SELECT 1", ()).await.is_ok()
         } else {
             false
@@ -121,10 +152,7 @@ impl DatabaseEngine for LibsqlDatabaseEngine {
         cursor: Option<String>,
         limit: usize,
     ) -> Result<Vec<TableInfo>, EngineError> {
-        let conn = self
-            .conn
-            .as_ref()
-            .ok_or_else(|| EngineError::Connection("Not connected".into()))?;
+        let conn = self.read_conn()?;
 
         let mut query_str = "SELECT name as table_name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'".to_string();
 
@@ -144,30 +172,29 @@ impl DatabaseEngine for LibsqlDatabaseEngine {
             .await
             .map_err(|e| EngineError::Execution(e.to_string()))?;
 
+        let mut stat_estimates: std::collections::HashMap<String, u64> =
+            std::collections::HashMap::new();
+        if let Ok(stat_stmt) = conn.prepare("SELECT tbl, stat FROM sqlite_stat1").await {
+            if let Ok(mut stat_rows) = stat_stmt.query(()).await {
+                while let Ok(Some(stat_row)) = stat_rows.next().await {
+                    if let (Ok(tbl), Ok(stat_str)) = (stat_row.get_str(0), stat_row.get_str(1)) {
+                        if let Some(first_num) = stat_str.split_whitespace().next() {
+                            if let Ok(est) = first_num.parse::<u64>() {
+                                stat_estimates.entry(tbl.to_string()).or_insert(est);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut tables = Vec::new();
         while let Ok(Some(row)) = rows.next().await {
             if let Ok(name) = row.get_str(0) {
+                let estimate = stat_estimates.get(name).copied().unwrap_or(0);
                 tables.push(TableInfo {
                     name: name.to_string(),
-                    row_count_estimate: {
-                        let mut estimate = 0u64;
-                        if let Ok(stat_stmt) = conn
-                            .prepare("SELECT stat FROM sqlite_stat1 WHERE tbl = ?1")
-                            .await
-                        {
-                            if let Ok(mut stat_rows) = stat_stmt.query([name]).await {
-                                if let Ok(Some(stat_row)) = stat_rows.next().await {
-                                    if let Ok(stat_str) = stat_row.get_str(0) {
-                                        if let Some(first_num) = stat_str.split_whitespace().next()
-                                        {
-                                            estimate = first_num.parse::<u64>().unwrap_or(0);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        estimate
-                    },
+                    row_count_estimate: estimate,
                     columns: None,
                     foreign_keys: None,
                 });
@@ -269,10 +296,9 @@ impl DatabaseEngine for LibsqlDatabaseEngine {
         sql: &str,
         params: &[serde_json::Value],
     ) -> Result<QueryResult, EngineError> {
-        let conn = self
-            .conn
-            .as_ref()
-            .ok_or_else(|| EngineError::Connection("Not connected".into()))?;
+        if self.conn.is_none() {
+            return Err(EngineError::Connection("Not connected".into()));
+        }
 
         let first_word = sql.split_whitespace().next().unwrap_or("").to_uppercase();
         let is_mutation = matches!(
@@ -308,8 +334,12 @@ impl DatabaseEngine for LibsqlDatabaseEngine {
             }
         }
 
-        if is_mutation {
-            let stmt = conn
+        let stmt = if is_mutation {
+            let write_conn = self
+                .conn
+                .as_ref()
+                .ok_or_else(|| EngineError::Connection("Not connected".into()))?;
+            let stmt = write_conn
                 .prepare(sql)
                 .await
                 .map_err(|e| EngineError::Execution(e.to_string()))?;
@@ -325,12 +355,13 @@ impl DatabaseEngine for LibsqlDatabaseEngine {
                 truncated: None,
                 next_cursor: None,
             });
-        }
-
-        let stmt = conn
-            .prepare(sql)
-            .await
-            .map_err(|e| EngineError::Execution(e.to_string()))?;
+        } else {
+            let read_conn = self.read_conn()?;
+            read_conn
+                .prepare(sql)
+                .await
+                .map_err(|e| EngineError::Execution(e.to_string()))?
+        };
         let mut rows = stmt
             .query(libsql::params_from_iter(libsql_params))
             .await
