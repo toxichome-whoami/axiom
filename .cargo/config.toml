@@ -2,5 +2,4 @@
 linker = "rust-lld"
 
 [env]
-CFLAGS_x86_64_pc_windows_gnu = "-Wno-error=date-time -Wno-date-time"
-"CFLAGS_x86_64-pc-windows-gnu" = "-Wno-error=date-time -Wno-date-time"
+CFLAGS_x86_64_pc_windows_gnu = "-fno-sanitize=undefined -Wno-error=date-time -Wno-date-time"
