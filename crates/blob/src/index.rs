@@ -299,15 +299,11 @@ impl BlobIndex {
                 batch.remove(&self.ttl_keyspace, Self::ttl_key(exp, namespace, key));
             }
 
-            let should_delete = match self.decrement_refcount_in_batch(
-                &mut batch,
-                &meta.hash,
-                meta.inline,
-                now,
-            )? {
-                Some(r) => r.refcount == 0,
-                None => true,
-            };
+            let should_delete =
+                match self.decrement_refcount_in_batch(&mut batch, &meta.hash, meta.inline, now)? {
+                    Some(r) => r.refcount == 0,
+                    None => true,
+                };
 
             if should_delete && meta.inline {
                 batch.remove(&self.inline_keyspace, meta.hash.as_bytes());
@@ -1128,9 +1124,12 @@ impl BlobIndex {
                 continue;
             };
 
-            let entry = expected_refs
-                .entry(meta.hash.clone())
-                .or_insert((0, meta.size, meta.created_at, meta.inline));
+            let entry = expected_refs.entry(meta.hash.clone()).or_insert((
+                0,
+                meta.size,
+                meta.created_at,
+                meta.inline,
+            ));
             entry.0 += 1;
             if !meta.inline {
                 entry.3 = false;
@@ -1180,7 +1179,9 @@ impl BlobIndex {
                 }
                 None => {
                     if cur.refcount != 0 || cur.deletable_after.is_none() {
-                        let del_at = cur.deletable_after.unwrap_or(now.saturating_add(grace_secs));
+                        let del_at = cur
+                            .deletable_after
+                            .unwrap_or(now.saturating_add(grace_secs));
                         cur.refcount = 0;
                         cur.deletable_after = Some(del_at);
                         if let Ok(bytes) = serde_json::to_vec(&cur) {

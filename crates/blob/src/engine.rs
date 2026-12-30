@@ -123,8 +123,11 @@ impl BlobEngine {
         let mut hashing_reader = crate::hash::HashingAsyncReader::new(reader, &mut hasher);
 
         let mut inline_buffer: Vec<u8> = Vec::new();
-        let mut temp_file: Option<(tokio::fs::File, std::path::PathBuf, crate::store::DeleteOnDrop)> =
-            None;
+        let mut temp_file: Option<(
+            tokio::fs::File,
+            std::path::PathBuf,
+            crate::store::DeleteOnDrop,
+        )> = None;
         let mut buffer = vec![0u8; 128 * 1024];
         let mut size = 0u64;
 
@@ -167,7 +170,7 @@ impl BlobEngine {
         }
 
         // Flush data to disk and release file handle before rename/commit
-        let mut temp_opt = if let Some((mut file, path, guard)) = temp_file {
+        let mut temp_opt = if let Some((file, path, guard)) = temp_file {
             file.sync_data().await?;
             drop(file);
             Some((path, guard))
@@ -359,9 +362,9 @@ impl BlobEngine {
             metadata: metadata.unwrap_or_default(),
         };
 
-        let (_ref, _orphaned) =
-            self.index
-                .commit_put_conditional(namespace, key, &meta, condition)?;
+        let (_ref, _orphaned) = self
+            .index
+            .commit_put_conditional(namespace, key, &meta, condition)?;
         Ok(meta)
     }
 
@@ -1436,8 +1439,9 @@ impl BlobEngine {
     /// Two-phase reconciler: repairs index refcounts/counters and removes orphaned disk blobs past GC grace.
     /// Returns `(repaired_refs, repaired_namespaces, unlinked_orphans)`.
     pub async fn reconcile(&self) -> Result<(usize, usize, usize), BlobError> {
-        let (repaired_refs, repaired_ns) =
-            self.index.reconcile_index(crate::index::DEFAULT_GC_GRACE_SECS)?;
+        let (repaired_refs, repaired_ns) = self
+            .index
+            .reconcile_index(crate::index::DEFAULT_GC_GRACE_SECS)?;
         let disk_hashes = self.store.list_stored_hashes().await?;
         let mut unlinked = 0usize;
 
@@ -2221,5 +2225,112 @@ mod tests {
 
         let empty_items = engine.list(ns, Some("main/"), None, 10).unwrap().items;
         assert!(empty_items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_put_delete_same_hash_no_data_loss() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = std::sync::Arc::new(
+            BlobEngine::new(tmp.path(), 16, 1024 * 1024, true)
+                .await
+                .unwrap(),
+        );
+        let payload = vec![0xABu8; 1024];
+
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let eng = engine.clone();
+            let data = payload.clone();
+            handles.push(tokio::spawn(async move {
+                let key = format!("k-{}", i % 2);
+                for _ in 0..5 {
+                    let _ = eng.put("race-ns", &key, None, &data).await.unwrap();
+                    let _ = eng.delete("race-ns", "k-other").await;
+                }
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        // Survivor keys must still read intact
+        let meta = engine.put("race-ns", "k-0", None, &payload).await.unwrap();
+        let (_m, bytes) = engine.get_bytes("race-ns", "k-0").await.unwrap();
+        assert_eq!(bytes, payload);
+        assert!(engine.store.exists(&meta.hash).await);
+    }
+
+    #[tokio::test]
+    async fn test_put_condition_and_reconcile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = BlobEngine::new(tmp.path(), 16, 1024 * 1024, true)
+            .await
+            .unwrap();
+
+        let meta = engine
+            .put_with_condition(
+                "cond-ns",
+                "obj.bin",
+                None,
+                b"payload-larger-than-16-bytes-1",
+                None,
+                None,
+                &crate::models::PutCondition::IfNoneMatchAny,
+            )
+            .await
+            .unwrap();
+
+        // Duplicate IfNoneMatchAny must fail with PreconditionFailed
+        let err = engine
+            .put_with_condition(
+                "cond-ns",
+                "obj.bin",
+                None,
+                b"payload-larger-than-16-bytes-2",
+                None,
+                None,
+                &crate::models::PutCondition::IfNoneMatchAny,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BlobError::PreconditionFailed(_)));
+
+        // IfMatch with correct hash succeeds
+        let meta2 = engine
+            .put_with_condition(
+                "cond-ns",
+                "obj.bin",
+                None,
+                b"payload-larger-than-16-bytes-2",
+                None,
+                None,
+                &crate::models::PutCondition::IfMatch(meta.hash),
+            )
+            .await
+            .unwrap();
+        assert_ne!(meta2.size, 0);
+
+        let (repaired_refs, repaired_ns, _unlinked) = engine.reconcile().await.unwrap();
+        assert_eq!(repaired_refs, 0);
+        assert_eq!(repaired_ns, 0);
+    }
+
+    #[tokio::test]
+    async fn test_scrub_batch_cursor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = BlobEngine::new(tmp.path(), 16, 1024 * 1024, true)
+            .await
+            .unwrap();
+        for i in 0..3 {
+            let data = format!("large-blob-content-for-scrub-{}", i).into_bytes();
+            engine
+                .put("scrub-ns", &format!("f{}", i), None, &data)
+                .await
+                .unwrap();
+        }
+        let (v1, c1, done1) = engine.scrub_batch(2).await.unwrap();
+        assert_eq!((v1, c1, done1), (2, 0, false));
+        let (v2, c2, done2) = engine.scrub_batch(2).await.unwrap();
+        assert_eq!((v2, c2, done2), (1, 0, true));
     }
 }

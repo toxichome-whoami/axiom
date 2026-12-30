@@ -154,6 +154,17 @@ pub async fn start_daemons() {
             "Native Blob Storage Engine initialized at '{}'",
             config.blob.path
         );
+        if let Ok(blob_engine) = crate::blobs::get_blob_engine() {
+            let blob_maintenance_handle = tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                loop {
+                    interval.tick().await;
+                    let _ = blob_engine.sweep_expired().await;
+                    let _ = blob_engine.scrub_batch(64).await;
+                }
+            });
+            register_daemon(blob_maintenance_handle);
+        }
     }
 }
 

@@ -103,8 +103,11 @@ fn check_conditional_not_modified(
         .get(header::IF_NONE_MATCH)
         .and_then(|h| h.to_str().ok())
         .is_some_and(|inm| {
-            let t = inm.trim();
-            t == etag_val || t == raw_hash
+            inm.split(',').any(|candidate| {
+                let t = candidate.trim();
+                let unweak = t.strip_prefix("W/").unwrap_or(t).trim();
+                t == "*" || unweak == etag_val || unweak == raw_hash
+            })
         });
 
     let ims_matches = !inm_matches
@@ -185,9 +188,15 @@ fn parse_http_byte_range(
         ));
     };
 
-    let mut parts = spec.split('-');
-    let start_str = parts.next().unwrap_or("").trim();
-    let end_str = parts.next().unwrap_or("").trim();
+    let Some((start_str, end_str)) = spec.split_once('-') else {
+        return Err(AxiomError::new(
+            "RANGE_NOT_SATISFIABLE",
+            "Invalid Range header",
+            StatusCode::RANGE_NOT_SATISFIABLE,
+        ));
+    };
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
 
     if start_str.is_empty() && !end_str.is_empty() {
         let suffix = end_str.parse::<u64>().map_err(|_| {
@@ -256,6 +265,9 @@ fn map_blob_error(err: BlobError) -> AxiomError {
             &format!("Object '{}/{}' already exists", namespace, key),
             StatusCode::CONFLICT,
         ),
+        BlobError::PreconditionFailed(msg) => {
+            AxiomError::new("PRECONDITION_FAILED", &msg, StatusCode::PRECONDITION_FAILED)
+        }
         BlobError::PayloadTooLarge { size, max } => AxiomError::new(
             "PAYLOAD_TOO_LARGE",
             &format!("Payload size {} exceeds allowed max of {} bytes", size, max),
@@ -590,6 +602,7 @@ pub async fn get_blob_handler(
 pub async fn head_blob_handler(
     Path((namespace, key)): Path<(String, String)>,
     RawQuery(raw_query): RawQuery,
+    headers: HeaderMap,
     Extension(auth): Extension<AuthContext>,
 ) -> Result<Response, AxiomError> {
     PolicyEngine::evaluate_blob(&auth, &namespace, &key, "READ")?;
@@ -604,6 +617,9 @@ pub async fn head_blob_handler(
             .map(|q| q.contains("ticket_sig="))
             .unwrap_or(false);
 
+    let etag_val = format!("\"{}\"", meta.hash);
+    let last_modified =
+        chrono::DateTime::from_timestamp(meta.created_at, 0).map(|dt| dt.to_rfc2822());
     let disposition = build_content_disposition(&key, false);
 
     let cache_control = if is_ticket_auth {
@@ -612,14 +628,31 @@ pub async fn head_blob_handler(
         "private, no-cache, must-revalidate"
     };
 
+    if let Some(resp) = check_conditional_not_modified(
+        &headers,
+        &etag_val,
+        &meta.hash,
+        meta.created_at,
+        last_modified.as_deref(),
+        Some(cache_control),
+        is_ticket_auth,
+    )? {
+        return Ok(resp);
+    }
+
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, meta.content_type)
         .header(header::CONTENT_LENGTH, meta.size.to_string())
-        .header(header::ETAG, format!("\"{}\"", meta.hash))
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::ETAG, etag_val)
         .header(header::CACHE_CONTROL, cache_control)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::CONTENT_DISPOSITION, disposition);
+
+    if let Some(ref lm) = last_modified {
+        builder = builder.header(header::LAST_MODIFIED, lm.as_str());
+    }
 
     if is_ticket_auth {
         builder = builder

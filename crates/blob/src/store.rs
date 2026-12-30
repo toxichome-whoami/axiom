@@ -127,7 +127,8 @@ impl FileStore {
         file.sync_data().await?;
         drop(file);
 
-        let _lock = self.lock_hash(hash).await;
+        let _ = target_path;
+        let target_path = self.content_path(hash)?;
         if tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
             return Ok(());
         }
@@ -473,7 +474,11 @@ impl FileStore {
 
         let part_filename = format!("part_{:06}.part", part_number);
         let part_path = staging_dir.join(part_filename);
-        let tmp_part_path = staging_dir.join(format!("part_{:06}.{}.tmp", part_number, uuid::Uuid::new_v4()));
+        let tmp_part_path = staging_dir.join(format!(
+            "part_{:06}.{}.tmp",
+            part_number,
+            uuid::Uuid::new_v4()
+        ));
         let mut guard = DeleteOnDrop::new(tmp_part_path.clone());
 
         let mut file = tokio::fs::File::create(&tmp_part_path).await?;
