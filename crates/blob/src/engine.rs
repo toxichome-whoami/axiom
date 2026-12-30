@@ -123,7 +123,8 @@ impl BlobEngine {
         let mut hashing_reader = crate::hash::HashingAsyncReader::new(reader, &mut hasher);
 
         let mut inline_buffer: Vec<u8> = Vec::new();
-        let mut temp_file: Option<(tokio::fs::File, std::path::PathBuf)> = None;
+        let mut temp_file: Option<(tokio::fs::File, std::path::PathBuf, crate::store::DeleteOnDrop)> =
+            None;
         let mut buffer = vec![0u8; 128 * 1024];
         let mut size = 0u64;
 
@@ -135,16 +136,13 @@ impl BlobEngine {
             }
             let new_size = size + (n as u64);
             if new_size > self.max_object_bytes {
-                if let Some((_, ref temp_path)) = temp_file {
-                    let _ = tokio::fs::remove_file(temp_path).await;
-                }
                 return Err(BlobError::PayloadTooLarge {
                     size: new_size,
                     max: self.max_object_bytes,
                 });
             }
 
-            if let Some((ref mut file, _)) = temp_file {
+            if let Some((ref mut file, _, _)) = temp_file {
                 file.write_all(&buffer[..n]).await?;
             } else if new_size <= self.inline_max_bytes {
                 inline_buffer.extend_from_slice(&buffer[..n]);
@@ -155,6 +153,7 @@ impl BlobEngine {
                 if let Some(parent) = temp_path.parent() {
                     tokio::fs::create_dir_all(parent).await?;
                 }
+                let guard = crate::store::DeleteOnDrop::new(temp_path.clone());
                 let mut file = tokio::fs::File::create(&temp_path).await?;
                 if !inline_buffer.is_empty() {
                     file.write_all(&inline_buffer).await?;
@@ -162,15 +161,16 @@ impl BlobEngine {
                     inline_buffer.shrink_to_fit();
                 }
                 file.write_all(&buffer[..n]).await?;
-                temp_file = Some((file, temp_path));
+                temp_file = Some((file, temp_path, guard));
             }
             size = new_size;
         }
 
-        // Release file handle before potential rename or deletion
-        let temp_path_opt = if let Some((file, path)) = temp_file {
+        // Flush data to disk and release file handle before rename/commit
+        let mut temp_opt = if let Some((mut file, path, guard)) = temp_file {
+            file.sync_data().await?;
             drop(file);
-            Some(path)
+            Some((path, guard))
         } else {
             None
         };
@@ -187,9 +187,6 @@ impl BlobEngine {
                     .unwrap_or(0);
                 let net_bytes = info.total_bytes.saturating_sub(existing_size);
                 if net_bytes + size > max_quota {
-                    if let Some(ref temp_path) = temp_path_opt {
-                        let _ = tokio::fs::remove_file(temp_path).await;
-                    }
                     return Err(BlobError::QuotaExceeded {
                         namespace: namespace.to_string(),
                         current: net_bytes,
@@ -204,29 +201,28 @@ impl BlobEngine {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        let is_inline = temp_path_opt.is_none();
+        let is_inline = temp_opt.is_none();
 
-        match temp_path_opt {
+        let _hash_lock = self.store.lock_hash(&hash).await;
+        match temp_opt.take() {
             None => {
                 self.index.put_inline_payload(&hash, &inline_buffer)?;
             }
-            Some(temp_path) => {
+            Some((temp_path, mut guard)) => {
                 let target_path = self.store.content_path(&hash)?;
-                if tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
-                    let _ = tokio::fs::remove_file(&temp_path).await;
-                } else {
+                if !tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
                     if let Some(parent) = target_path.parent() {
                         tokio::fs::create_dir_all(parent).await?;
                     }
                     if let Err(e) = tokio::fs::rename(&temp_path, &target_path).await {
                         if !tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
-                            let _ = tokio::fs::remove_file(&temp_path).await;
                             return Err(BlobError::Io(format!(
                                 "Failed to commit streamed blob: {}",
                                 e
                             )));
                         }
-                        let _ = tokio::fs::remove_file(&temp_path).await;
+                    } else {
+                        guard.disarm();
                     }
                 }
             }
@@ -246,10 +242,7 @@ impl BlobEngine {
             metadata: metadata.unwrap_or_default(),
         };
 
-        let (_ref, orphaned) = self.index.commit_put(namespace, key, &meta)?;
-        if let Some(old_hash) = orphaned {
-            let _ = self.store.remove(&old_hash).await;
-        }
+        let (_ref, _orphaned) = self.index.commit_put(namespace, key, &meta)?;
         Ok(meta)
     }
 
@@ -282,6 +275,30 @@ impl BlobEngine {
         data: &[u8],
         ttl_seconds: Option<u64>,
         metadata: Option<std::collections::HashMap<String, String>>,
+    ) -> Result<BlobMetadata, BlobError> {
+        self.put_with_condition(
+            namespace,
+            key,
+            content_type,
+            data,
+            ttl_seconds,
+            metadata,
+            &crate::models::PutCondition::None,
+        )
+        .await
+    }
+
+    /// Stores a binary payload with atomic `PutCondition` (`If-Match`, `If-None-Match`) enforcement.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn put_with_condition(
+        &self,
+        namespace: &str,
+        key: &str,
+        content_type: Option<&str>,
+        data: &[u8],
+        ttl_seconds: Option<u64>,
+        metadata: Option<std::collections::HashMap<String, String>>,
+        condition: &crate::models::PutCondition,
     ) -> Result<BlobMetadata, BlobError> {
         validate_namespace(namespace)?;
         validate_key(key)?;
@@ -321,6 +338,7 @@ impl BlobEngine {
             .as_secs() as i64;
         let is_inline = size <= self.inline_max_bytes;
 
+        let _hash_lock = self.store.lock_hash(&hash).await;
         if is_inline {
             self.index.put_inline_payload(&hash, data)?;
         } else {
@@ -341,10 +359,9 @@ impl BlobEngine {
             metadata: metadata.unwrap_or_default(),
         };
 
-        let (_ref, orphaned) = self.index.commit_put(namespace, key, &meta)?;
-        if let Some(old_hash) = orphaned {
-            let _ = self.store.remove(&old_hash).await;
-        }
+        let (_ref, _orphaned) =
+            self.index
+                .commit_put_conditional(namespace, key, &meta, condition)?;
         Ok(meta)
     }
 
@@ -523,15 +540,8 @@ impl BlobEngine {
         validate_namespace(namespace)?;
         validate_key(key)?;
 
-        let (meta_opt, should_delete_physical) = self.index.commit_delete(namespace, key)?;
-        if let Some(meta) = meta_opt {
-            if should_delete_physical && !meta.inline {
-                let _ = self.store.remove(&meta.hash).await;
-            }
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        let (meta_opt, _should_delete_physical) = self.index.commit_delete(namespace, key)?;
+        Ok(meta_opt.is_some())
     }
 
     /// Deletes multiple objects in a batch operation (S3 Multi-Object Delete).
@@ -954,6 +964,9 @@ impl BlobEngine {
             received_bytes: 0,
             checksum: checksum.map(|s| s.to_string()),
             owner: owner.map(|s| s.to_string()),
+            ttl_seconds: None,
+            metadata: std::collections::HashMap::new(),
+            part_hashes: std::collections::BTreeMap::new(),
         };
 
         self.index.save_upload_session(&session)?;
@@ -1220,22 +1233,36 @@ impl BlobEngine {
             .unwrap_or_default()
             .as_secs() as i64;
 
+        let _hash_lock = self.store.lock_hash(&hash).await;
+        let is_inline = if size <= self.inline_max_bytes {
+            if let Ok(bytes) = self.store.read_bytes(&hash).await {
+                self.index.put_inline_payload(&hash, &bytes)?;
+                if self.index.is_zero_refcount(&hash).unwrap_or(false) {
+                    let _ = self.store.remove(&hash).await;
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let expires_at = session.ttl_seconds.map(|ttl| now + ttl as i64);
+
         let meta = BlobMetadata {
             hash,
             size,
             content_type: session.content_type,
             created_at: now,
-            inline: false,
-            expires_at: None,
-            metadata: std::collections::HashMap::new(),
+            inline: is_inline,
+            expires_at,
+            metadata: session.metadata,
         };
 
-        let (_ref, orphaned) = self
+        let (_ref, _orphaned) = self
             .index
             .commit_put(&session.namespace, &session.key, &meta)?;
-        if let Some(old_hash) = orphaned {
-            let _ = self.store.remove(&old_hash).await;
-        }
         let _ = self.index.delete_upload_session(upload_id);
         self.session_locks.remove(upload_id);
         self.session_hashers.remove(upload_id);
@@ -1320,7 +1347,7 @@ impl BlobEngine {
         Ok((verified, corrupted))
     }
 
-    /// Identifies and removes expired blobs, reclaiming disk space when refcounts reach 0.
+    /// Identifies and removes expired blobs, and reclaims zero-refcount disk blobs past the GC grace window.
     pub async fn sweep_expired(&self) -> Result<usize, BlobError> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1329,16 +1356,101 @@ impl BlobEngine {
 
         let deleted = self.index.sweep_expired_blobs(now)?;
         let count = deleted.len();
+        let gc_swept = self.sweep_gc_pending(256).await.unwrap_or(0);
+        let upload_swept = self.sweep_expired_upload_sessions().await.unwrap_or(0);
 
-        for (_, _, hash, should_delete) in deleted {
-            if should_delete {
+        Ok(count + gc_swept + upload_swept)
+    }
+
+    /// Safely unlinks zero-refcount disk blobs whose GC grace period has elapsed.
+    pub async fn sweep_gc_pending(&self, limit: usize) -> Result<usize, BlobError> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let candidates = self.index.claim_expired_gc_hashes(now, limit)?;
+        let mut removed = 0usize;
+
+        for hash in candidates {
+            let _lock = self.store.lock_hash(&hash).await;
+            if self.index.is_zero_refcount(&hash).unwrap_or(false) {
                 let _ = self.store.remove(&hash).await;
+                let _ = self.index.finalize_gc_hash(&hash);
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Checkpointed background scrub batch: verifies up to `batch_size` content hashes, quarantining corrupt files.
+    /// Returns `(verified, corrupted, completed_cycle)`.
+    pub async fn scrub_batch(&self, batch_size: usize) -> Result<(u64, u64, bool), BlobError> {
+        let mut hashes = self.index.list_content_hashes()?;
+        hashes.sort();
+        if hashes.is_empty() {
+            let _ = self.index.set_scrub_cursor(None);
+            return Ok((0, 0, true));
+        }
+
+        let cursor = self.index.get_scrub_cursor()?;
+        let start_idx = match cursor.as_deref() {
+            Some(c) => match hashes.binary_search_by(|h| h.as_str().cmp(c)) {
+                Ok(idx) => idx + 1,
+                Err(idx) => idx,
+            },
+            None => 0,
+        };
+
+        if start_idx >= hashes.len() {
+            let _ = self.index.set_scrub_cursor(None);
+            return Ok((0, 0, true));
+        }
+
+        let end_idx = (start_idx + batch_size.max(1)).min(hashes.len());
+        let mut verified = 0u64;
+        let mut corrupted = 0u64;
+
+        for hash in &hashes[start_idx..end_idx] {
+            match self.scrub_blob(hash).await {
+                Ok(true) => verified += 1,
+                Ok(false) => {
+                    corrupted += 1;
+                    let _lock = self.store.lock_hash(hash).await;
+                    let _ = self.store.quarantine_corrupted(hash).await;
+                }
+                Err(_) => corrupted += 1,
             }
         }
 
-        let upload_swept = self.sweep_expired_upload_sessions().await.unwrap_or(0);
+        let completed = end_idx >= hashes.len();
+        let next_cursor = if completed {
+            None
+        } else {
+            hashes.get(end_idx - 1).map(|s| s.as_str())
+        };
+        let _ = self.index.set_scrub_cursor(next_cursor);
 
-        Ok(count + upload_swept)
+        Ok((verified, corrupted, completed))
+    }
+
+    /// Two-phase reconciler: repairs index refcounts/counters and removes orphaned disk blobs past GC grace.
+    /// Returns `(repaired_refs, repaired_namespaces, unlinked_orphans)`.
+    pub async fn reconcile(&self) -> Result<(usize, usize, usize), BlobError> {
+        let (repaired_refs, repaired_ns) =
+            self.index.reconcile_index(crate::index::DEFAULT_GC_GRACE_SECS)?;
+        let disk_hashes = self.store.list_stored_hashes().await?;
+        let mut unlinked = 0usize;
+
+        for hash in disk_hashes {
+            let _lock = self.store.lock_hash(&hash).await;
+            if self.index.is_zero_refcount(&hash).unwrap_or(false) {
+                let _ = self.store.remove(&hash).await;
+                let _ = self.index.finalize_gc_hash(&hash);
+                unlinked += 1;
+            }
+        }
+
+        Ok((repaired_refs, repaired_ns, unlinked))
     }
 }
 

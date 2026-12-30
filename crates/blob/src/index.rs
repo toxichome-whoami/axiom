@@ -7,10 +7,13 @@
  */
 
 use crate::error::BlobError;
-use crate::models::{BlobEntry, BlobMetadata, ContentRef, NamespaceInfo};
-use fjall::{Database, Keyspace, KeyspaceCreateOptions};
+use crate::models::{BlobEntry, BlobMetadata, ContentRef, NamespaceInfo, PutCondition};
+use fjall::{Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
+
+pub const DEFAULT_GC_GRACE_SECS: i64 = 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct NamespaceRecord {
@@ -28,7 +31,6 @@ struct NamespaceRecord {
 }
 
 pub struct BlobIndex {
-    #[allow(dead_code)]
     db: Database,
     /// Keyspace `meta`: key is `{namespace}\0{key}` -> JSON BlobMetadata
     meta_keyspace: Keyspace,
@@ -40,13 +42,19 @@ pub struct BlobIndex {
     namespaces_keyspace: Keyspace,
     /// Keyspace `uploads`: key is `{upload_id}` -> JSON UploadSession
     uploads_keyspace: Keyspace,
+    /// Keyspace `gc_pending`: key is `{deletable_after_be:8}{hash}` -> empty
+    gc_pending_keyspace: Keyspace,
+    /// Keyspace `ttl_index`: key is `{expires_at_be:8}{namespace}\0{key}` -> empty
+    ttl_keyspace: Keyspace,
+    /// Keyspace `state`: key is e.g. `scrub_cursor` -> state bytes
+    state_keyspace: Keyspace,
 }
 
 impl BlobIndex {
     /// Opens or creates the Fjall LSM keyspaces for blob metadata indexing.
     /// CONTRACT:
     ///  - Precondition: `path` must be a directory path with write permissions.
-    ///  - Returns `BlobIndex` with `meta`, `content`, `inline`, `namespaces`, and `uploads` keyspaces ready.
+    ///  - Returns `BlobIndex` with `meta`, `content`, `inline`, `namespaces`, `uploads`, `gc_pending`, `ttl_index`, and `state` keyspaces ready.
     ///  - Idempotent: Yes.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, BlobError> {
         let db = Database::builder(path.as_ref())
@@ -60,6 +68,9 @@ impl BlobIndex {
         let inline_keyspace = db.keyspace("inline", KeyspaceCreateOptions::default)?;
         let namespaces_keyspace = db.keyspace("namespaces", KeyspaceCreateOptions::default)?;
         let uploads_keyspace = db.keyspace("uploads", KeyspaceCreateOptions::default)?;
+        let gc_pending_keyspace = db.keyspace("gc_pending", KeyspaceCreateOptions::default)?;
+        let ttl_keyspace = db.keyspace("ttl_index", KeyspaceCreateOptions::default)?;
+        let state_keyspace = db.keyspace("state", KeyspaceCreateOptions::default)?;
 
         Ok(Self {
             db,
@@ -68,7 +79,33 @@ impl BlobIndex {
             inline_keyspace,
             namespaces_keyspace,
             uploads_keyspace,
+            gc_pending_keyspace,
+            ttl_keyspace,
+            state_keyspace,
         })
+    }
+
+    fn gc_key(deletable_after: i64, hash: &str) -> Vec<u8> {
+        let mut k = Vec::with_capacity(8 + hash.len());
+        k.extend_from_slice(&deletable_after.to_be_bytes());
+        k.extend_from_slice(hash.as_bytes());
+        k
+    }
+
+    fn ttl_key(expires_at: i64, namespace: &str, key: &str) -> Vec<u8> {
+        let mut k = Vec::with_capacity(8 + namespace.len() + 1 + key.len());
+        k.extend_from_slice(&expires_at.to_be_bytes());
+        k.extend_from_slice(namespace.as_bytes());
+        k.push(0);
+        k.extend_from_slice(key.as_bytes());
+        k
+    }
+
+    fn now_unix() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64
     }
 
     /// Formats compound key for the metadata keyspace: `{namespace}\0{key}`.
@@ -121,62 +158,129 @@ impl BlobIndex {
 
     /// Atomically records or replaces object metadata and increments the content refcount.
     /// Returns the updated `ContentRef` and an optional orphaned hash if the previous content
-    /// refcount dropped to zero and requires physical disk removal.
+    /// refcount dropped to zero (already enqueued in `gc_pending` for non-inline blobs).
     pub fn commit_put(
         &self,
         namespace: &str,
         key: &str,
         metadata: &BlobMetadata,
     ) -> Result<(ContentRef, Option<String>), BlobError> {
-        let mk = Self::meta_key(namespace, key);
-        let mut orphaned_hash: Option<String> = None;
+        self.commit_put_conditional(namespace, key, metadata, &PutCondition::None)
+    }
 
-        // Check if previous metadata existed for this key; if so, decrement old hash refcount
-        let old_size_opt = if let Some(old_slice) = self.meta_keyspace.get(&mk)? {
-            if let Ok(old_meta) = serde_json::from_slice::<BlobMetadata>(&old_slice) {
-                if old_meta.hash != metadata.hash {
-                    let should_delete = match self.decrement_refcount(&old_meta.hash)? {
-                        Some(r) => r.refcount == 0,
-                        None => true,
-                    };
-                    if should_delete {
-                        if old_meta.inline {
-                            let _ = self.inline_keyspace.remove(old_meta.hash.as_bytes());
-                        } else {
-                            orphaned_hash = Some(old_meta.hash);
-                        }
-                    }
-                }
-                Some(old_meta.size)
-            } else {
-                None
-            }
+    /// Atomically records or replaces object metadata subject to a `PutCondition` inside a single Fjall `WriteBatch`.
+    pub fn commit_put_conditional(
+        &self,
+        namespace: &str,
+        key: &str,
+        metadata: &BlobMetadata,
+        condition: &PutCondition,
+    ) -> Result<(ContentRef, Option<String>), BlobError> {
+        let mk = Self::meta_key(namespace, key);
+        let existing_meta = if let Some(old_slice) = self.meta_keyspace.get(&mk)? {
+            serde_json::from_slice::<BlobMetadata>(&old_slice).ok()
         } else {
             None
         };
 
-        // Increment content refcount
-        let content_ref =
-            self.increment_refcount(&metadata.hash, metadata.size, metadata.created_at)?;
-
-        // Write new metadata record
-        let meta_json = serde_json::to_vec(metadata)
-            .map_err(|e| BlobError::Engine(format!("Failed to serialize metadata: {}", e)))?;
-        self.meta_keyspace.insert(&mk, meta_json)?;
-
-        // Automatically ensure namespace bucket is registered and update atomic counters
-        let is_dir_marker = key.ends_with("/.axiom_dir") || key == ".axiom_dir";
-        if !is_dir_marker {
-            self.adjust_namespace_counters(namespace, old_size_opt, Some(metadata.size))?;
-        } else {
-            let _ = self.ensure_namespace(namespace);
+        match condition {
+            PutCondition::None => {}
+            PutCondition::IfMatch(expected) => {
+                let norm = expected.trim().trim_matches('"');
+                match existing_meta.as_ref() {
+                    Some(m) if m.hash == norm => {}
+                    _ => {
+                        return Err(BlobError::PreconditionFailed(
+                            "If-Match ETag precondition failed".to_string(),
+                        ));
+                    }
+                }
+            }
+            PutCondition::IfNoneMatchAny => {
+                if existing_meta.is_some() {
+                    return Err(BlobError::PreconditionFailed(
+                        "If-None-Match: * precondition failed (object already exists)".to_string(),
+                    ));
+                }
+            }
+            PutCondition::IfNoneMatch(disallowed) => {
+                let norm = disallowed.trim().trim_matches('"');
+                if let Some(m) = existing_meta.as_ref() {
+                    if m.hash == norm {
+                        return Err(BlobError::PreconditionFailed(
+                            "If-None-Match ETag precondition failed".to_string(),
+                        ));
+                    }
+                }
+            }
         }
 
+        let mut batch = self.db.batch();
+        let mut orphaned_hash: Option<String> = None;
+        let now = Self::now_unix();
+
+        let old_size_opt = if let Some(old_meta) = existing_meta {
+            if let Some(old_exp) = old_meta.expires_at {
+                batch.remove(&self.ttl_keyspace, Self::ttl_key(old_exp, namespace, key));
+            }
+            if old_meta.hash != metadata.hash {
+                let should_delete = match self.decrement_refcount_in_batch(
+                    &mut batch,
+                    &old_meta.hash,
+                    old_meta.inline,
+                    now,
+                )? {
+                    Some(r) => r.refcount == 0,
+                    None => true,
+                };
+                if should_delete {
+                    if old_meta.inline {
+                        batch.remove(&self.inline_keyspace, old_meta.hash.as_bytes());
+                    } else {
+                        orphaned_hash = Some(old_meta.hash);
+                    }
+                }
+            }
+            Some(old_meta.size)
+        } else {
+            None
+        };
+
+        // Increment content refcount in the same batch (handling same-hash self-update cleanly)
+        let content_ref = self.increment_refcount_in_batch(
+            &mut batch,
+            &metadata.hash,
+            metadata.size,
+            metadata.created_at,
+        )?;
+
+        // Write new metadata record & TTL index entry
+        let meta_json = serde_json::to_vec(metadata)
+            .map_err(|e| BlobError::Engine(format!("Failed to serialize metadata: {}", e)))?;
+        batch.insert(&self.meta_keyspace, &mk, meta_json);
+        if let Some(exp) = metadata.expires_at {
+            batch.insert(&self.ttl_keyspace, Self::ttl_key(exp, namespace, key), b"");
+        }
+
+        // Update namespace counters atomically in the same batch
+        let is_dir_marker = key.ends_with("/.axiom_dir") || key == ".axiom_dir";
+        if !is_dir_marker {
+            self.adjust_namespace_counters_in_batch(
+                &mut batch,
+                namespace,
+                old_size_opt,
+                Some(metadata.size),
+            )?;
+        } else {
+            self.ensure_namespace_in_batch(&mut batch, namespace)?;
+        }
+
+        batch.commit()?;
         Ok((content_ref, orphaned_hash))
     }
 
-    /// Removes an object metadata record and decrements its content refcount.
-    /// Returns (Option<BlobMetadata>, should_delete_physical_blob: bool).
+    /// Removes an object metadata record and decrements its content refcount atomically via `WriteBatch`.
+    /// Returns `(Option<BlobMetadata>, should_delete_physical_blob: bool)`.
     pub fn commit_delete(
         &self,
         namespace: &str,
@@ -187,37 +291,60 @@ impl BlobIndex {
             let meta: BlobMetadata = serde_json::from_slice(&slice)
                 .map_err(|e| BlobError::Engine(format!("Corrupt metadata record: {}", e)))?;
 
-            // Remove metadata mapping
-            self.meta_keyspace.remove(&mk)?;
+            let mut batch = self.db.batch();
+            let now = Self::now_unix();
 
-            // Decrement refcount
-            let should_delete = match self.decrement_refcount(&meta.hash)? {
+            batch.remove(&self.meta_keyspace, &mk);
+            if let Some(exp) = meta.expires_at {
+                batch.remove(&self.ttl_keyspace, Self::ttl_key(exp, namespace, key));
+            }
+
+            let should_delete = match self.decrement_refcount_in_batch(
+                &mut batch,
+                &meta.hash,
+                meta.inline,
+                now,
+            )? {
                 Some(r) => r.refcount == 0,
                 None => true,
             };
 
-            // If inline and refcount is 0, purge from inline keyspace
             if should_delete && meta.inline {
-                let _ = self.inline_keyspace.remove(meta.hash.as_bytes());
+                batch.remove(&self.inline_keyspace, meta.hash.as_bytes());
             }
 
             let is_dir_marker = key.ends_with("/.axiom_dir") || key == ".axiom_dir";
             if !is_dir_marker {
-                self.adjust_namespace_counters(namespace, Some(meta.size), None)?;
+                self.adjust_namespace_counters_in_batch(
+                    &mut batch,
+                    namespace,
+                    Some(meta.size),
+                    None,
+                )?;
             }
 
+            batch.commit()?;
             Ok((Some(meta), should_delete))
         } else {
             Ok((None, false))
         }
     }
 
-    /// Increments content refcount in the content keyspace.
-    fn increment_refcount(&self, hash: &str, size: u64, now: i64) -> Result<ContentRef, BlobError> {
+    /// Increments content refcount inside an active `OwnedWriteBatch`, clearing any pending GC marker.
+    fn increment_refcount_in_batch(
+        &self,
+        batch: &mut OwnedWriteBatch,
+        hash: &str,
+        size: u64,
+        now: i64,
+    ) -> Result<ContentRef, BlobError> {
         let hk = hash.as_bytes();
         let updated = if let Some(slice) = self.content_keyspace.get(hk)? {
             let mut r: ContentRef = serde_json::from_slice(&slice)
                 .map_err(|e| BlobError::Engine(format!("Corrupt content ref: {}", e)))?;
+            if let Some(old_gc) = r.deletable_after.take() {
+                batch.remove(&self.gc_pending_keyspace, Self::gc_key(old_gc, hash));
+            }
             r.refcount += 1;
             r
         } else {
@@ -225,17 +352,25 @@ impl BlobIndex {
                 refcount: 1,
                 size,
                 created_at: now,
+                deletable_after: None,
             }
         };
 
         let bytes = serde_json::to_vec(&updated)
             .map_err(|e| BlobError::Engine(format!("Failed to serialize content ref: {}", e)))?;
-        self.content_keyspace.insert(hk, bytes)?;
+        batch.insert(&self.content_keyspace, hk, bytes);
         Ok(updated)
     }
 
-    /// Decrements content refcount. If refcount hits 0, returns the 0-refcount record.
-    fn decrement_refcount(&self, hash: &str) -> Result<Option<ContentRef>, BlobError> {
+    /// Decrements content refcount inside an active `OwnedWriteBatch`.
+    /// Non-inline blobs hitting 0 are marked with `deletable_after` and queued in `gc_pending`.
+    fn decrement_refcount_in_batch(
+        &self,
+        batch: &mut OwnedWriteBatch,
+        hash: &str,
+        is_inline: bool,
+        now: i64,
+    ) -> Result<Option<ContentRef>, BlobError> {
         let hk = hash.as_bytes();
         if let Some(slice) = self.content_keyspace.get(hk)? {
             let mut r: ContentRef = serde_json::from_slice(&slice)
@@ -244,16 +379,81 @@ impl BlobIndex {
                 r.refcount -= 1;
                 let bytes = serde_json::to_vec(&r)
                     .map_err(|e| BlobError::Engine(format!("Serialize error: {}", e)))?;
-                self.content_keyspace.insert(hk, bytes)?;
+                batch.insert(&self.content_keyspace, hk, bytes);
                 Ok(Some(r))
             } else {
                 r.refcount = 0;
-                self.content_keyspace.remove(hk)?;
+                if is_inline {
+                    batch.remove(&self.content_keyspace, hk);
+                } else {
+                    let del_at = now.saturating_add(DEFAULT_GC_GRACE_SECS);
+                    r.deletable_after = Some(del_at);
+                    let bytes = serde_json::to_vec(&r)
+                        .map_err(|e| BlobError::Engine(format!("Serialize error: {}", e)))?;
+                    batch.insert(&self.content_keyspace, hk, bytes);
+                    batch.insert(&self.gc_pending_keyspace, Self::gc_key(del_at, hash), b"");
+                }
                 Ok(Some(r))
             }
         } else {
             Ok(None)
         }
+    }
+
+    /// Checks whether a content hash currently has zero references (or no record).
+    pub fn is_zero_refcount(&self, hash: &str) -> Result<bool, BlobError> {
+        if let Some(slice) = self.content_keyspace.get(hash.as_bytes())? {
+            let r: ContentRef = serde_json::from_slice(&slice)
+                .map_err(|e| BlobError::Engine(format!("Corrupt content ref: {}", e)))?;
+            Ok(r.refcount == 0)
+        } else {
+            Ok(true)
+        }
+    }
+
+    /// Returns up to `limit` hashes whose GC grace window has elapsed (`deletable_after <= now`).
+    pub fn claim_expired_gc_hashes(
+        &self,
+        now: i64,
+        limit: usize,
+    ) -> Result<Vec<String>, BlobError> {
+        let mut hashes = Vec::new();
+        for guard in self.gc_pending_keyspace.iter() {
+            let (raw_key, _) = guard.into_inner()?;
+            if raw_key.len() < 8 {
+                continue;
+            }
+            let ts = i64::from_be_bytes(raw_key[..8].try_into().unwrap_or([0; 8]));
+            if ts > now {
+                break;
+            }
+            if let Ok(hash) = std::str::from_utf8(&raw_key[8..]) {
+                hashes.push(hash.to_string());
+                if hashes.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(hashes)
+    }
+
+    /// Removes a hash's `content` and `gc_pending` entries after physical file removal.
+    pub fn finalize_gc_hash(&self, hash: &str) -> Result<(), BlobError> {
+        let hk = hash.as_bytes();
+        let mut batch = self.db.batch();
+        if let Some(slice) = self.content_keyspace.get(hk)? {
+            if let Ok(r) = serde_json::from_slice::<ContentRef>(&slice) {
+                if r.refcount > 0 {
+                    return Ok(());
+                }
+                if let Some(del_at) = r.deletable_after {
+                    batch.remove(&self.gc_pending_keyspace, Self::gc_key(del_at, hash));
+                }
+            }
+        }
+        batch.remove(&self.content_keyspace, hk);
+        batch.commit()?;
+        Ok(())
     }
 
     /// Lists objects within a namespace with optional prefix matching and cursor pagination.
@@ -399,6 +599,75 @@ impl BlobIndex {
         self.namespaces_keyspace
             .insert(namespace.as_bytes(), bytes)?;
         let _ = created_now;
+        Ok(())
+    }
+
+    fn adjust_namespace_counters_in_batch(
+        &self,
+        batch: &mut OwnedWriteBatch,
+        namespace: &str,
+        old_size: Option<u64>,
+        new_size: Option<u64>,
+    ) -> Result<(), BlobError> {
+        let mut record = if let Some(slice) = self.namespaces_keyspace.get(namespace.as_bytes())? {
+            serde_json::from_slice::<NamespaceRecord>(&slice)
+                .map_err(|e| BlobError::Engine(format!("Corrupt namespace record: {}", e)))?
+        } else {
+            NamespaceRecord {
+                name: namespace.to_string(),
+                created_at: Self::now_unix(),
+                max_bytes: None,
+                is_public: false,
+                cors_origins: Vec::new(),
+                total_objects: 0,
+                total_bytes: 0,
+            }
+        };
+
+        match (old_size, new_size) {
+            (None, Some(add)) => {
+                record.total_objects = record.total_objects.saturating_add(1);
+                record.total_bytes = record.total_bytes.saturating_add(add);
+            }
+            (Some(sub), None) => {
+                record.total_objects = record.total_objects.saturating_sub(1);
+                record.total_bytes = record.total_bytes.saturating_sub(sub);
+            }
+            (Some(sub), Some(add)) => {
+                record.total_bytes = record.total_bytes.saturating_sub(sub).saturating_add(add);
+            }
+            (None, None) => {}
+        }
+
+        let bytes = serde_json::to_vec(&record)
+            .map_err(|e| BlobError::Engine(format!("Failed to serialize namespace: {}", e)))?;
+        batch.insert(&self.namespaces_keyspace, namespace.as_bytes(), bytes);
+        Ok(())
+    }
+
+    fn ensure_namespace_in_batch(
+        &self,
+        batch: &mut OwnedWriteBatch,
+        namespace: &str,
+    ) -> Result<(), BlobError> {
+        if self
+            .namespaces_keyspace
+            .get(namespace.as_bytes())?
+            .is_none()
+        {
+            let record = NamespaceRecord {
+                name: namespace.to_string(),
+                created_at: Self::now_unix(),
+                max_bytes: None,
+                is_public: false,
+                cors_origins: Vec::new(),
+                total_objects: 0,
+                total_bytes: 0,
+            };
+            let bytes = serde_json::to_vec(&record)
+                .map_err(|e| BlobError::Engine(format!("Failed to serialize namespace: {}", e)))?;
+            batch.insert(&self.namespaces_keyspace, namespace.as_bytes(), bytes);
+        }
         Ok(())
     }
 
@@ -781,25 +1050,37 @@ impl BlobIndex {
         Ok(hashes)
     }
 
-    /// Identifies and purges blobs whose expires_at timestamp is in the past.
-    /// Returns a list of (namespace, key, hash, should_delete_physical_file).
+    /// Identifies and purges expired blobs via `ttl_index` (O(expired) instead of full table scan).
+    /// Returns a list of `(namespace, key, hash, should_delete_physical_file)`.
     pub fn sweep_expired_blobs(
         &self,
         now: i64,
     ) -> Result<Vec<(String, String, String, bool)>, BlobError> {
         let mut expired = Vec::new();
+        let mut stale_ttl_keys = Vec::new();
 
-        for guard in self.meta_keyspace.iter() {
-            let (raw_key, raw_val) = guard.into_inner()?;
-            if let Some((ns, key)) = Self::parse_meta_key(&raw_key) {
-                if let Ok(meta) = serde_json::from_slice::<BlobMetadata>(&raw_val) {
-                    if let Some(exp) = meta.expires_at {
-                        if exp <= now {
-                            expired.push((ns, key));
-                        }
-                    }
-                }
+        for guard in self.ttl_keyspace.iter() {
+            let (raw_key, _) = guard.into_inner()?;
+            if raw_key.len() < 8 {
+                continue;
             }
+            let exp = i64::from_be_bytes(raw_key[..8].try_into().unwrap_or([0; 8]));
+            if exp > now {
+                break;
+            }
+            if let Some((ns, key)) = Self::parse_meta_key(&raw_key[8..]) {
+                expired.push((ns, key));
+            } else {
+                stale_ttl_keys.push(raw_key.to_vec());
+            }
+        }
+
+        if !stale_ttl_keys.is_empty() {
+            let mut batch = self.db.batch();
+            for k in stale_ttl_keys {
+                batch.remove(&self.ttl_keyspace, k);
+            }
+            let _ = batch.commit();
         }
 
         let mut deleted = Vec::with_capacity(expired.len());
@@ -810,5 +1091,146 @@ impl BlobIndex {
         }
 
         Ok(deleted)
+    }
+
+    /// Reads the persisted scrub cursor hash (if any).
+    pub fn get_scrub_cursor(&self) -> Result<Option<String>, BlobError> {
+        if let Some(slice) = self.state_keyspace.get(b"scrub_cursor")? {
+            Ok(std::str::from_utf8(&slice).ok().map(|s| s.to_string()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Persists or clears the scrub cursor hash.
+    pub fn set_scrub_cursor(&self, cursor: Option<&str>) -> Result<(), BlobError> {
+        match cursor {
+            Some(c) => self.state_keyspace.insert(b"scrub_cursor", c.as_bytes())?,
+            None => self.state_keyspace.remove(b"scrub_cursor")?,
+        }
+        Ok(())
+    }
+
+    /// Phase 1 reconciler: scans `meta` to verify/repair `content` refcounts, `namespaces` counters, and `ttl_index`.
+    /// Returns `(repaired_content_refs, repaired_namespaces)`.
+    pub fn reconcile_index(&self, grace_secs: i64) -> Result<(usize, usize), BlobError> {
+        let mut expected_refs: HashMap<String, (u64, u64, i64, bool)> = HashMap::new();
+        let mut expected_ns: HashMap<String, (u64, u64)> = HashMap::new();
+        let mut ttl_entries: Vec<Vec<u8>> = Vec::new();
+        let now = Self::now_unix();
+
+        for guard in self.meta_keyspace.iter() {
+            let (raw_key, raw_val) = guard.into_inner()?;
+            let Some((ns, key)) = Self::parse_meta_key(&raw_key) else {
+                continue;
+            };
+            let Ok(meta) = serde_json::from_slice::<BlobMetadata>(&raw_val) else {
+                continue;
+            };
+
+            let entry = expected_refs
+                .entry(meta.hash.clone())
+                .or_insert((0, meta.size, meta.created_at, meta.inline));
+            entry.0 += 1;
+            if !meta.inline {
+                entry.3 = false;
+            }
+
+            let is_dir_marker = key.ends_with("/.axiom_dir") || key == ".axiom_dir";
+            if !is_dir_marker {
+                let ns_entry = expected_ns.entry(ns.clone()).or_insert((0, 0));
+                ns_entry.0 += 1;
+                ns_entry.1 += meta.size;
+            } else {
+                expected_ns.entry(ns.clone()).or_insert((0, 0));
+            }
+
+            if let Some(exp) = meta.expires_at {
+                ttl_entries.push(Self::ttl_key(exp, &ns, &key));
+            }
+        }
+
+        let mut batch = self.db.batch();
+        let mut repaired_refs = 0usize;
+        let mut repaired_ns = 0usize;
+
+        // Reconcile existing content records
+        let mut seen_hashes = std::collections::HashSet::new();
+        for guard in self.content_keyspace.iter() {
+            let (raw_key, raw_val) = guard.into_inner()?;
+            let Ok(hash) = std::str::from_utf8(&raw_key).map(|s| s.to_string()) else {
+                continue;
+            };
+            seen_hashes.insert(hash.clone());
+            let Ok(mut cur) = serde_json::from_slice::<ContentRef>(&raw_val) else {
+                continue;
+            };
+            match expected_refs.get(&hash) {
+                Some(&(exp_count, _, _, _)) => {
+                    if cur.refcount != exp_count || cur.deletable_after.is_some() {
+                        if let Some(del_at) = cur.deletable_after.take() {
+                            batch.remove(&self.gc_pending_keyspace, Self::gc_key(del_at, &hash));
+                        }
+                        cur.refcount = exp_count;
+                        if let Ok(bytes) = serde_json::to_vec(&cur) {
+                            batch.insert(&self.content_keyspace, hash.as_bytes(), bytes);
+                        }
+                        repaired_refs += 1;
+                    }
+                }
+                None => {
+                    if cur.refcount != 0 || cur.deletable_after.is_none() {
+                        let del_at = cur.deletable_after.unwrap_or(now.saturating_add(grace_secs));
+                        cur.refcount = 0;
+                        cur.deletable_after = Some(del_at);
+                        if let Ok(bytes) = serde_json::to_vec(&cur) {
+                            batch.insert(&self.content_keyspace, hash.as_bytes(), bytes);
+                        }
+                        batch.insert(&self.gc_pending_keyspace, Self::gc_key(del_at, &hash), b"");
+                        repaired_refs += 1;
+                    }
+                }
+            }
+        }
+
+        // Insert missing content refs
+        for (hash, (exp_count, size, created_at, _)) in expected_refs {
+            if !seen_hashes.contains(&hash) {
+                let rec = ContentRef {
+                    refcount: exp_count,
+                    size,
+                    created_at,
+                    deletable_after: None,
+                };
+                if let Ok(bytes) = serde_json::to_vec(&rec) {
+                    batch.insert(&self.content_keyspace, hash.as_bytes(), bytes);
+                }
+                repaired_refs += 1;
+            }
+        }
+
+        // Reconcile namespace counters
+        for (ns, (exp_objs, exp_bytes)) in expected_ns {
+            if let Some(slice) = self.namespaces_keyspace.get(ns.as_bytes())? {
+                if let Ok(mut rec) = serde_json::from_slice::<NamespaceRecord>(&slice) {
+                    if rec.total_objects != exp_objs || rec.total_bytes != exp_bytes {
+                        rec.total_objects = exp_objs;
+                        rec.total_bytes = exp_bytes;
+                        if let Ok(bytes) = serde_json::to_vec(&rec) {
+                            batch.insert(&self.namespaces_keyspace, ns.as_bytes(), bytes);
+                        }
+                        repaired_ns += 1;
+                    }
+                }
+            }
+        }
+
+        // Ensure TTL index entries exist
+        for tk in ttl_entries {
+            batch.insert(&self.ttl_keyspace, tk, b"");
+        }
+
+        batch.commit()?;
+        Ok((repaired_refs, repaired_ns))
     }
 }

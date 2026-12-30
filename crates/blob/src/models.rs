@@ -82,6 +82,28 @@ pub struct UploadSession {
     /// Identity (API key name or admin username) who initiated the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Optional TTL in seconds to apply to the finalized blob.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
+    /// Optional custom metadata tags to apply to the finalized blob.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub metadata: std::collections::HashMap<String, String>,
+    /// Verified `(size, blake3_hex)` per 1-indexed part number.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub part_hashes: std::collections::BTreeMap<u32, (u64, String)>,
+}
+
+/// Optimistic concurrency / conditional write precondition for `put`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PutCondition {
+    #[default]
+    None,
+    /// Succeeds only if object exists and its hash/ETag matches.
+    IfMatch(String),
+    /// Succeeds only if object does not exist (`If-None-Match: *`).
+    IfNoneMatchAny,
+    /// Succeeds only if object does not exist or its hash/ETag differs.
+    IfNoneMatch(String),
 }
 
 /// Status descriptor returned when querying an active resumable upload session.
@@ -106,6 +128,9 @@ pub struct ContentRef {
     pub size: u64,
     /// Initial ingestion timestamp in Unix seconds.
     pub created_at: i64,
+    /// Unix timestamp after which a zero-refcount file may be unlinked from disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletable_after: Option<i64>,
 }
 
 /// Full object descriptor returned by directory listing queries.

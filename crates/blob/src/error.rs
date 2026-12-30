@@ -39,6 +39,8 @@ pub enum BlobError {
     UploadSessionNotFound(String),
     /// Upload offset mismatch during resumable upload.
     OffsetMismatch { expected: u64, actual: u64 },
+    /// Precondition failed (e.g. If-Match / If-None-Match mismatch).
+    PreconditionFailed(String),
     /// Host filesystem disk space exhausted (ENOSPC / ERROR_DISK_FULL).
     InsufficientStorage(String),
     /// Host filesystem input/output failure.
@@ -87,6 +89,7 @@ impl fmt::Display for BlobError {
                 "Upload offset mismatch: expected offset {}, but received {}",
                 expected, actual
             ),
+            Self::PreconditionFailed(msg) => write!(f, "Precondition failed: {}", msg),
             Self::InsufficientStorage(msg) => write!(f, "Host storage full: {}", msg),
             Self::Io(msg) => write!(f, "Storage I/O failure: {}", msg),
             Self::Engine(msg) => write!(f, "Storage engine error: {}", msg),

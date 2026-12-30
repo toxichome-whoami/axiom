@@ -10,10 +10,36 @@ use crate::error::BlobError;
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
+const HASH_LOCK_STRIPES: usize = 256;
+const DEFAULT_MAX_CONCURRENT_READS: usize = 256;
+
+/// RAII guard that removes a staging/temp file on drop unless disarmed after atomic rename.
+pub struct DeleteOnDrop(Option<PathBuf>);
+
+impl DeleteOnDrop {
+    pub fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    pub fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for DeleteOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 pub struct FileStore {
     base_dir: PathBuf,
     data_dir: PathBuf,
     tmp_dir: PathBuf,
+    hash_locks: Vec<tokio::sync::Mutex<()>>,
+    read_semaphore: tokio::sync::Semaphore,
 }
 
 impl FileStore {
@@ -30,16 +56,28 @@ impl FileStore {
         tokio::fs::create_dir_all(&data_dir).await?;
         tokio::fs::create_dir_all(&tmp_dir).await?;
 
+        let hash_locks = (0..HASH_LOCK_STRIPES)
+            .map(|_| tokio::sync::Mutex::new(()))
+            .collect();
+
         let store = Self {
             base_dir,
             data_dir,
             tmp_dir,
+            hash_locks,
+            read_semaphore: tokio::sync::Semaphore::new(DEFAULT_MAX_CONCURRENT_READS),
         };
 
         // Sweep any orphaned temporary upload files remaining from previous crashes
         let _ = store.sweep_orphaned_tmp().await;
 
         Ok(store)
+    }
+
+    /// Acquires the striped per-hash mutex serializing physical file creation/deletion.
+    pub async fn lock_hash(&self, hash: &str) -> tokio::sync::MutexGuard<'_, ()> {
+        let stripe = hash.as_bytes().first().copied().unwrap_or(0) as usize % HASH_LOCK_STRIPES;
+        self.hash_locks[stripe].lock().await
     }
 
     /// Computes the sharded content-addressed filesystem path for a given BLAKE3 hash.
@@ -81,12 +119,18 @@ impl FileStore {
 
         let temp_filename = format!("upload_{}_{}.tmp", hash, uuid::Uuid::new_v4());
         let temp_path = self.tmp_dir.join(temp_filename);
+        let mut guard = DeleteOnDrop::new(temp_path.clone());
 
         // Stream bytes to staging file and flush data
         let mut file = tokio::fs::File::create(&temp_path).await?;
         file.write_all(data).await?;
         file.sync_data().await?;
         drop(file);
+
+        let _lock = self.lock_hash(hash).await;
+        if tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
+            return Ok(());
+        }
 
         // Ensure parent directory (ab/cd) exists
         if let Some(parent) = target_path.parent() {
@@ -95,32 +139,82 @@ impl FileStore {
 
         // Atomic rename into content-addressed location
         if let Err(e) = tokio::fs::rename(&temp_path, &target_path).await {
-            // If target already exists (concurrent write of same content), remove temp and succeed
             if tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
-                let _ = tokio::fs::remove_file(&temp_path).await;
                 return Ok(());
             }
-            let _ = tokio::fs::remove_file(&temp_path).await;
             return Err(BlobError::Io(format!("Failed to commit blob file: {}", e)));
         }
+        guard.disarm();
 
         Ok(())
     }
 
-    /// Opens an existing stored blob for asynchronous reading.
+    /// Opens an existing stored blob for asynchronous reading (concurrency-bounded).
     pub async fn open(&self, hash: &str) -> Result<tokio::fs::File, BlobError> {
+        let _permit = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.read_semaphore.acquire(),
+        )
+        .await
+        .map_err(|_| BlobError::Engine("Storage read capacity saturated".to_string()))?
+        .map_err(|_| BlobError::Engine("Storage read semaphore closed".to_string()))?;
+
         let path = self.content_path(hash)?;
         tokio::fs::File::open(path)
             .await
             .map_err(|e| BlobError::Io(format!("Failed to open blob file: {}", e)))
     }
 
-    /// Reads the entire content of a blob into memory.
+    /// Reads the entire content of a blob into memory (concurrency-bounded).
     pub async fn read_bytes(&self, hash: &str) -> Result<Vec<u8>, BlobError> {
+        let _permit = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.read_semaphore.acquire(),
+        )
+        .await
+        .map_err(|_| BlobError::Engine("Storage read capacity saturated".to_string()))?
+        .map_err(|_| BlobError::Engine("Storage read semaphore closed".to_string()))?;
+
         let path = self.content_path(hash)?;
         tokio::fs::read(path)
             .await
             .map_err(|e| BlobError::Io(format!("Failed to read blob file: {}", e)))
+    }
+
+    /// Moves a corrupted blob aside to `<hash>.corrupted` for operator inspection.
+    pub async fn quarantine_corrupted(&self, hash: &str) -> Result<(), BlobError> {
+        let path = self.content_path(hash)?;
+        if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+            let mut corrupted = path.clone();
+            corrupted.set_extension("corrupted");
+            tokio::fs::rename(path, corrupted).await?;
+        }
+        Ok(())
+    }
+
+    /// Lists all 64-char hex content hashes currently stored on disk under `data/`.
+    pub async fn list_stored_hashes(&self) -> Result<Vec<String>, BlobError> {
+        let mut hashes = Vec::new();
+        let mut lvl1 = tokio::fs::read_dir(&self.data_dir).await?;
+        while let Ok(Some(e1)) = lvl1.next_entry().await {
+            if !e1.path().is_dir() {
+                continue;
+            }
+            let mut lvl2 = tokio::fs::read_dir(e1.path()).await?;
+            while let Ok(Some(e2)) = lvl2.next_entry().await {
+                if !e2.path().is_dir() {
+                    continue;
+                }
+                let mut files = tokio::fs::read_dir(e2.path()).await?;
+                while let Ok(Some(f)) = files.next_entry().await {
+                    let name = f.file_name().to_string_lossy().to_string();
+                    if name.len() == 64 && name.chars().all(|c| c.is_ascii_hexdigit()) {
+                        hashes.push(name);
+                    }
+                }
+            }
+        }
+        Ok(hashes)
     }
 
     /// Deletes the physical blob file from content-addressed storage.
@@ -379,10 +473,16 @@ impl FileStore {
 
         let part_filename = format!("part_{:06}.part", part_number);
         let part_path = staging_dir.join(part_filename);
+        let tmp_part_path = staging_dir.join(format!("part_{:06}.{}.tmp", part_number, uuid::Uuid::new_v4()));
+        let mut guard = DeleteOnDrop::new(tmp_part_path.clone());
 
-        let mut file = tokio::fs::File::create(&part_path).await?;
+        let mut file = tokio::fs::File::create(&tmp_part_path).await?;
         file.write_all(data).await?;
-        file.sync_all().await?;
+        file.sync_data().await?;
+        drop(file);
+
+        tokio::fs::rename(&tmp_part_path, &part_path).await?;
+        guard.disarm();
         Ok(())
     }
 
@@ -407,6 +507,7 @@ impl FileStore {
 
         let temp_filename = format!("assembly_{}_{}.tmp", upload_id, uuid::Uuid::new_v4());
         let temp_path = self.tmp_dir.join(temp_filename);
+        let mut guard = DeleteOnDrop::new(temp_path.clone());
         let mut dest_file = tokio::fs::File::create(&temp_path).await?;
 
         let mut hasher = crate::hash::Blake3StreamHasher::new();
@@ -430,29 +531,30 @@ impl FileStore {
             }
         }
 
-        // Drop file handle cleanly before atomic rename; avoid blocking fsync pipeline stall.
+        dest_file.sync_data().await?;
         drop(dest_file);
 
         let hash = hasher.finalize_hex();
         let total_bytes = hasher.bytes_read();
         let target_path = self.content_path(&hash)?;
 
-        // Deduplication check: if target already exists, drop temp file
-        if tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
-            let _ = tokio::fs::remove_file(&temp_path).await;
-        } else {
-            if let Some(parent) = target_path.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            if let Err(e) = tokio::fs::rename(&temp_path, &target_path).await {
-                if !tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
-                    let _ = tokio::fs::remove_file(&temp_path).await;
-                    return Err(BlobError::Io(format!(
-                        "Failed to commit assembled blob: {}",
-                        e
-                    )));
+        {
+            let _lock = self.lock_hash(&hash).await;
+            // Deduplication check: if target already exists, drop temp file via guard
+            if !tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
+                if let Some(parent) = target_path.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
                 }
-                let _ = tokio::fs::remove_file(&temp_path).await;
+                if let Err(e) = tokio::fs::rename(&temp_path, &target_path).await {
+                    if !tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
+                        return Err(BlobError::Io(format!(
+                            "Failed to commit assembled blob: {}",
+                            e
+                        )));
+                    }
+                } else {
+                    guard.disarm();
+                }
             }
         }
 
