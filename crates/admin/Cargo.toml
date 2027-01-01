@@ -1,0 +1,28 @@
+[package]
+name = "axiom-admin"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Admin API router and handlers for system configuration, identity, and observability"
+
+[dependencies]
+axiom-core = { workspace = true }
+axiom-cache = { workspace = true }
+axiom-metadata = { workspace = true }
+axiom-policy = { workspace = true }
+axiom-db = { workspace = true }
+axiom-cluster = { workspace = true }
+axiom-metrics = { workspace = true }
+axiom-security = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+blake3 = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
+once_cell = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

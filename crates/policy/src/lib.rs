@@ -7,5 +7,7 @@
  */
 
 pub mod engine;
+pub mod permissions;
 
 pub use engine::PolicyEngine;
+pub use permissions::check_permission;

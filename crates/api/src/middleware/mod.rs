@@ -1,15 +1,8 @@
 /*
- * HTTP request processing middleware pipeline module registry.
- * Owned by: middleware
- * Key deps: axum, tower
- * Invariants: Middlewares evaluate in strict order: WAF -> Rate Limit -> Auth -> Route handlers.
- * Last structural change: Phase 6 addition of metrics middleware.
+ * HTTP response formatting middleware.
+ * Owned by: api
+ * Key deps: axum, serde_json
+ * Invariants: Security, rate limiting, and metrics middleware live in their domain crates.
  */
 
-pub mod auth;
-pub mod cache;
-pub mod csrf;
-pub mod metrics;
-pub mod rate_limit;
 pub mod response;
-pub mod waf;

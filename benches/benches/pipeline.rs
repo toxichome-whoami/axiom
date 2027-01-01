@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Axiom Comprehensive System & Pipeline Benchmark Suite
  * Owned by: benches
  * Key deps: criterion, tokio, axiom-core, axiom-policy, axiom-cache, axiom-db, axiom-blob, axiom-api, axiom-metadata
@@ -16,8 +16,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tower::ServiceExt;
 
-use axiom_api::database::filter_builder::build_where_clause;
-use axiom_api::middleware::auth::validate_api_key;
+use axiom_db::http::filter_builder::build_where_clause;
+use axiom_security::auth::validate_api_key;
 use axiom_api::server::app::create_app;
 use axiom_blob::{generate_ticket, validate_key, validate_namespace, verify_ticket};
 use axiom_cache::{CacheEngine, Durability};
@@ -28,7 +28,7 @@ use axiom_core::{
 use axiom_metadata::snapshot::{update_snapshot, ApiKeySnapshot, MetadataSnapshot, RoleSnapshot};
 use axiom_policy::PolicyEngine;
 
-// ─── Group A: Core Foundational Micro-Benchmarks ───────────────────────────
+// â”€â”€â”€ Group A: Core Foundational Micro-Benchmarks â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 fn bench_core_operations(c: &mut Criterion) {
     let mut group = c.benchmark_group("core");
@@ -84,7 +84,7 @@ fn bench_core_operations(c: &mut Criterion) {
     group.finish();
 }
 
-// ─── Group B: RBAC Policy Engine Micro-Benchmarks ───────────────────────────
+// â”€â”€â”€ Group B: RBAC Policy Engine Micro-Benchmarks â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 fn bench_policy_evaluation(c: &mut Criterion) {
     let mut group = c.benchmark_group("policy");
@@ -206,7 +206,7 @@ fn bench_policy_evaluation(c: &mut Criterion) {
     group.finish();
 }
 
-// ─── Group C: Cache Engine Micro-Benchmarks ────────────────────────────────
+// â”€â”€â”€ Group C: Cache Engine Micro-Benchmarks â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 fn bench_cache_operations(c: &mut Criterion) {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -278,7 +278,7 @@ fn bench_cache_operations(c: &mut Criterion) {
     group.finish();
 }
 
-// ─── Group D: Authentication & Middleware Micro-Benchmarks ───────────────────
+// â”€â”€â”€ Group D: Authentication & Middleware Micro-Benchmarks â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 fn bench_auth_verification(c: &mut Criterion) {
     let mut group = c.benchmark_group("middleware");
@@ -341,7 +341,7 @@ fn bench_auth_verification(c: &mut Criterion) {
     group.finish();
 }
 
-// ─── Group E: Database & Filter Builder Micro-Benchmarks ────────────────────
+// â”€â”€â”€ Group E: Database & Filter Builder Micro-Benchmarks â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 fn bench_filter_builder(c: &mut Criterion) {
     let mut group = c.benchmark_group("database");
@@ -409,7 +409,7 @@ fn bench_filter_builder(c: &mut Criterion) {
     });
 
     let ast_cache = dashmap::DashMap::new();
-    let sample_info = std::sync::Arc::new(axiom_api::database::handlers::CachedAstInfo {
+    let sample_info = std::sync::Arc::new(axiom_db::http::handlers::CachedAstInfo {
         is_mutation: false,
         operations: vec![("SELECT", vec!["users".to_string()])],
         formatted_sql: Some(sql_stmt.replace('?', "$1")),
@@ -428,7 +428,7 @@ fn bench_filter_builder(c: &mut Criterion) {
     group.finish();
 }
 
-// ─── Group F: Metadata Snapshot Micro-Benchmarks ───────────────────────────
+// â”€â”€â”€ Group F: Metadata Snapshot Micro-Benchmarks â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 fn bench_metadata_snapshot(c: &mut Criterion) {
     let mut group = c.benchmark_group("metadata");
@@ -474,7 +474,7 @@ fn bench_metadata_snapshot(c: &mut Criterion) {
     group.finish();
 }
 
-// ─── Group G: Hoisted Axum HTTP Pipeline Benchmarks ────────────────────────
+// â”€â”€â”€ Group G: Hoisted Axum HTTP Pipeline Benchmarks â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 fn bench_http_pipeline(c: &mut Criterion) {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -554,7 +554,7 @@ fn bench_http_pipeline(c: &mut Criterion) {
     group.finish();
 }
 
-// ─── Group H: Blob Storage & Capability Tickets Micro-Benchmarks ──────────
+// â”€â”€â”€ Group H: Blob Storage & Capability Tickets Micro-Benchmarks â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 fn bench_blob_operations(c: &mut Criterion) {
     let mut group = c.benchmark_group("blob");

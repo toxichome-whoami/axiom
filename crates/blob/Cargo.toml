@@ -8,6 +8,11 @@ description = "Embedded high-performance native blob storage engine for Axiom"
 
 [dependencies]
 axiom-core = { workspace = true }
+axiom-cache = { workspace = true }
+axiom-metadata = { workspace = true }
+axiom-policy = { workspace = true }
+axum = { workspace = true }
+chrono = { workspace = true }
 fjall = { workspace = true }
 blake3 = { workspace = true }
 serde = { workspace = true }
@@ -17,6 +22,10 @@ tracing = { workspace = true }
 bytes = { workspace = true }
 uuid = { workspace = true }
 dashmap = { workspace = true }
+futures = { workspace = true }
+tokio-util = { workspace = true }
+urlencoding = { workspace = true }
+
 
 [dev-dependencies]
 tempfile = { workspace = true }

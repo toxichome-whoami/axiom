@@ -12,6 +12,8 @@ axiom-cache = { workspace = true }
 axiom-db = { workspace = true }
 axiom-api = { workspace = true }
 axiom-blob = { workspace = true }
+axiom-security = { workspace = true }
+axiom-cluster = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true }
 tokio = { workspace = true }

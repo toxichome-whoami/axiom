@@ -1,16 +1,18 @@
 /*
  * Axum application router assembly, CORS policy, security header layer, and middleware pipeline.
- * Owned by: server
+ * Owned by: crates/api
  * Key deps: axum, tower_http, crate::middleware, crate::config, crate::api::admin, crate::api::mcp
  * Invariants: Middleware order is strictly WAF -> Rate Limit -> Auth -> Handlers; security headers attached to all responses.
  * Last structural change: Phase 4 mounting /mcp/v1 Model Context Protocol router.
  */
 
-use crate::middleware::{
-    auth::auth_middleware, rate_limit::rate_limit_middleware, waf::waf_middleware,
-};
 use axiom_core::AxiomError;
 use axiom_core::ConfigManager;
+use axiom_metrics::metrics_middleware;
+use axiom_security::{
+    auth::auth_middleware, csrf::csrf_middleware, rate_limit::rate_limit_middleware,
+    waf::waf_middleware,
+};
 use axum::http::header;
 use axum::{http::StatusCode, middleware, response::IntoResponse, routing::get, Json, Router};
 use serde_json::json;
@@ -66,7 +68,7 @@ async fn prometheus_metrics(
             .unwrap_or(false);
 
     if is_json {
-        let snapshot = crate::metrics::MetricsEngine::snapshot();
+        let snapshot = axiom_metrics::MetricsEngine::snapshot();
         let body = serde_json::to_string(&serde_json::json!({
             "success": true,
             "data": snapshot,
@@ -85,7 +87,7 @@ async fn prometheus_metrics(
             "text/plain; version=0.0.4; charset=utf-8",
         )
         .body(axum::body::Body::from(
-            crate::metrics::MetricsEngine::render_prometheus(),
+            axiom_metrics::MetricsEngine::render_prometheus(),
         ))
         .unwrap_or_else(|_| axum::response::Response::default()))
 }
@@ -217,34 +219,34 @@ pub fn create_app() -> Router {
         .route("/health", get(health_check))
         .nest(
             "/db",
-            crate::database::router::get_router().layer(query_timeout),
+            axiom_db::http::router::get_router().layer(query_timeout),
         )
         .nest(
             "/blobs",
-            crate::blobs::get_router().layer(axum::extract::DefaultBodyLimit::disable()),
+            axiom_blob::get_router().layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .layer(middleware::from_fn(auth_middleware))
-        .layer(middleware::from_fn(
-            crate::middleware::csrf::csrf_middleware,
-        ))
+        .layer(middleware::from_fn(csrf_middleware))
         .layer(middleware::from_fn(rate_limit_middleware));
 
     // Admin API versioning wrapper (auth applied inside get_router for protected routes)
-    let admin_routes = crate::admin::get_router()
+    let admin_routes = axiom_admin::get_router()
+        .nest(
+            "/blobs",
+            axiom_blob::get_admin_router().layer(middleware::from_fn(auth_middleware)),
+        )
         .layer(query_timeout)
-        .layer(middleware::from_fn(
-            crate::middleware::csrf::csrf_middleware,
-        ))
+        .layer(middleware::from_fn(csrf_middleware))
         .layer(middleware::from_fn(rate_limit_middleware));
 
     // Model Context Protocol (MCP) versioning wrapper
-    let mcp_routes = crate::mcp::router::get_router()
+    let mcp_routes = axiom_mcp::get_router()
         .layer(query_timeout)
         .layer(middleware::from_fn(auth_middleware))
         .layer(middleware::from_fn(rate_limit_middleware));
 
     // Web UI router
-    let ui_routes = crate::ui::get_router();
+    let ui_routes = axiom_ui::get_router();
 
     // High-performance selective compression predicate:
     // Compress text, JSON, HTML, CSS, JavaScript, and SVG for 70-85% bandwidth reduction.
@@ -261,13 +263,13 @@ pub fn create_app() -> Router {
     Router::new()
         .nest("/api/v1", api_routes)
         .nest("/admin/v1", admin_routes)
-        .nest("/internal/v1/cluster", crate::cluster::cluster_router())
+        .nest("/internal/v1/cluster", axiom_cluster::cluster_router())
         .nest("/mcp/v1", mcp_routes)
         .nest("/system", ui_routes)
-        .route("/system/", get(crate::ui::index_handler))
-        .route("/preview", get(crate::ui::index_handler))
-        .route("/share", get(crate::ui::index_handler))
-        .route("/view", get(crate::ui::index_handler))
+        .route("/system/", get(axiom_ui::index_handler))
+        .route("/preview", get(axiom_ui::index_handler))
+        .route("/share", get(axiom_ui::index_handler))
+        .route("/view", get(axiom_ui::index_handler))
         .layer(axum::extract::Extension(config.clone()))
         .merge(core_routes)
         .route("/favicon.ico", get(favicon))
@@ -276,9 +278,7 @@ pub fn create_app() -> Router {
             get(prometheus_metrics).layer(middleware::from_fn(auth_middleware)),
         )
         .fallback(fallback_handler)
-        .layer(middleware::from_fn(
-            crate::middleware::metrics::metrics_middleware,
-        ))
+        .layer(middleware::from_fn(metrics_middleware))
         .layer(cors)
         .layer(CompressionLayer::new().compress_when(compression_predicate))
         .layer(SetResponseHeaderLayer::overriding(

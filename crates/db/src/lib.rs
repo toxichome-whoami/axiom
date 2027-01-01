@@ -7,6 +7,7 @@
  */
 
 pub mod engines;
+pub mod http;
 pub mod pool;
 
 pub use engines::base::{

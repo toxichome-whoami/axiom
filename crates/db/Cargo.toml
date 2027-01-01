@@ -8,8 +8,16 @@ description = "Database connection pooling and SQL engine implementations for Ax
 
 [dependencies]
 axiom-core = { workspace = true }
+axiom-cache = { workspace = true }
 axiom-metadata = { workspace = true }
+axiom-metrics = { workspace = true }
+axiom-policy = { workspace = true }
+axum = { workspace = true }
 async-trait = { workspace = true }
+blake3 = { workspace = true }
+bytes = { workspace = true }
+regex = { workspace = true }
+sqlparser = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }

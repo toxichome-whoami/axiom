@@ -4,10 +4,16 @@ members = [
     "crates/metadata",
     "crates/policy",
     "crates/cache",
+    "crates/metrics",
     "crates/db",
+    "crates/blob",
+    "crates/security",
+    "crates/cluster",
+    "crates/admin",
+    "crates/mcp",
+    "crates/ui",
     "crates/api",
     "crates/cli",
-    "crates/blob",
     "crates/server",
     "tests",
     "benches",
@@ -26,8 +32,14 @@ axiom-core = { path = "crates/core" }
 axiom-metadata = { path = "crates/metadata" }
 axiom-policy = { path = "crates/policy" }
 axiom-cache = { path = "crates/cache" }
+axiom-metrics = { path = "crates/metrics" }
 axiom-db = { path = "crates/db" }
 axiom-blob = { path = "crates/blob" }
+axiom-security = { path = "crates/security" }
+axiom-cluster = { path = "crates/cluster" }
+axiom-admin = { path = "crates/admin" }
+axiom-mcp = { path = "crates/mcp" }
+axiom-ui = { path = "crates/ui" }
 axiom-api = { path = "crates/api" }
 axiom-cli = { path = "crates/cli" }
 

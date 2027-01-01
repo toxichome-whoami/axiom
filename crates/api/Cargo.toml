@@ -4,36 +4,24 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Axum HTTP API routing, middlewares, admin/MCP handlers, and embedded UI for Axiom"
+description = "Thin HTTP composition layer wiring domain routers, middleware, and lifecycle hooks for Axiom"
 
 [dependencies]
 axiom-core = { workspace = true }
 axiom-metadata = { workspace = true }
-axiom-policy = { workspace = true }
 axiom-cache = { workspace = true }
 axiom-db = { workspace = true }
+axiom-admin = { workspace = true }
 axiom-blob = { workspace = true }
+axiom-cluster = { workspace = true }
+axiom-mcp = { workspace = true }
+axiom-metrics = { workspace = true }
+axiom-security = { workspace = true }
+axiom-ui = { workspace = true }
 axum = { workspace = true }
-tower = { workspace = true }
 tower-http = { workspace = true }
-rust-embed = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-base64 = { workspace = true }
-blake3 = { workspace = true }
-dashmap = { workspace = true }
 once_cell = { workspace = true }
-sqlparser = { workspace = true }
 tokio = { workspace = true }
-tokio-util = { workspace = true }
-chrono = { workspace = true }
 tracing = { workspace = true }
-urlencoding = { workspace = true }
-sysinfo = { workspace = true }
-bytes = { workspace = true }
-libsql = { workspace = true }
-regex = { workspace = true }
-rand = { workspace = true }
-futures = { workspace = true }
-reqwest = { workspace = true }
-uuid = { workspace = true }

@@ -1,0 +1,11 @@
+[package]
+name = "axiom-ui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Embedded Web UI asset serving layer for Axiom"
+
+[dependencies]
+axum = { workspace = true }
+rust-embed = { workspace = true }

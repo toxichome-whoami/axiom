@@ -7,5 +7,7 @@
  */
 
 pub mod engine;
+pub mod runtime_cache;
 
 pub use engine::{CacheEngine, CacheStatsSnapshot, Durability};
+pub use runtime_cache::{MemoryCache, TursoCache};

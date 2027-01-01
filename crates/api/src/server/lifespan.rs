@@ -1,6 +1,6 @@
 /*
  * Background worker task supervisor coordinating log rotation, cache eviction, and metadata synchronization.
- * Owned by: server
+ * Owned by: crates/api
  * Key deps: tokio::task::JoinHandle, crate::logging, crate::metadata
  * Invariants: All spawned background tasks must be registered in DAEMONS and aborted on stop_daemons.
  * Last structural change: Phase 1 periodic metadata snapshot synchronization background task.
@@ -19,6 +19,7 @@ static DAEMONS: Lazy<Mutex<Vec<JoinHandle<()>>>> = Lazy::new(|| Mutex::new(Vec::
 ///  - Idempotent: No (spawns tasks each time called).
 pub async fn start_daemons() {
     let config = axiom_core::ConfigManager::get();
+    axiom_cluster::register_ban_event_bridge();
     let cache_backend = config.cache.backend.to_ascii_lowercase();
     let cache_needs_turso = cache_backend == "hybrid" || cache_backend == "hybird";
     let rl_needs_turso = config.rate_limit.backend == "turso";
@@ -49,21 +50,28 @@ pub async fn start_daemons() {
         } else {
             &config.rate_limit.turso_token
         };
-        if let Err(e) = crate::middleware::cache::TursoCache::init(url, token).await {
-            tracing::error!("Failed to initialize Turso cache: {}", e);
-        } else if cache_needs_turso && config.cache.enabled && config.cache.query_cache {
-            let entries = crate::middleware::cache::TursoCache::get_all_active_query_cache().await;
-            let count = entries.len();
-            crate::database::handlers::warm_cache_from_turso(entries).await;
-            tracing::info!(
-                "Pre-warmed L1 RAM cache with {} entries from Turso L2 storage",
-                count
-            );
+        match axiom_cache::TursoCache::init(url, token).await {
+            Err(e) => tracing::error!("Failed to initialize Turso cache: {}", e),
+            Ok(handle) => {
+                if let Some(handle) = handle {
+                    register_daemon(handle);
+                }
+                if cache_needs_turso && config.cache.enabled && config.cache.query_cache {
+                    let entries =
+                        axiom_cache::TursoCache::get_all_active_query_cache().await;
+                    let count = entries.len();
+                    axiom_db::http::handlers::warm_cache_from_turso(entries).await;
+                    tracing::info!(
+                        "Pre-warmed L1 RAM cache with {} entries from Turso L2 storage",
+                        count
+                    );
+                }
+            }
         }
     }
 
     // Initialize Persistent IP and API Key Ban Registry (M-7)
-    crate::security::ban_list::BanList::init_persistent().await;
+    axiom_security::BanList::init_persistent().await;
 
     // Initialize Persistent Capability Ticket Secret from metadata store
     match axiom_metadata::store::MetadataStore::get_or_create_system_secret("blob_ticket_secret")
@@ -105,8 +113,8 @@ pub async fn start_daemons() {
             axiom_cache::CacheEngine::sweep_expired().await;
             let _ = axiom_metadata::store::MetadataStore::cleanup_expired_bans().await;
             let _ = axiom_metadata::store::MetadataStore::cleanup_expired_tickets().await;
-            crate::cluster::signing::prune_nonces_now();
-            crate::cluster::handlers::prune_cluster_events_now();
+            axiom_cluster::signing::prune_nonces_now();
+            axiom_cluster::handlers::prune_cluster_events_now();
             let now_unix = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -139,7 +147,7 @@ pub async fn start_daemons() {
 
     // Background cluster peer heartbeat prober
     let cluster_heartbeat_handle = tokio::spawn(async move {
-        crate::cluster::ClusterBroadcaster::run_heartbeat_loop().await;
+        axiom_cluster::ClusterBroadcaster::run_heartbeat_loop().await;
     });
 
     {
@@ -154,7 +162,7 @@ pub async fn start_daemons() {
     let inline_max = axiom_core::parse_size(&config.blob.inline_max).unwrap_or(64 * 1024);
     let max_object =
         axiom_core::parse_size(&config.blob.max_object).unwrap_or(5 * 1024 * 1024 * 1024);
-    if let Err(e) = crate::blobs::init_blob_engine(
+    if let Err(e) = axiom_blob::init_blob_engine(
         &config.blob.path,
         inline_max as u64,
         max_object as u64,
@@ -168,7 +176,7 @@ pub async fn start_daemons() {
             "Native Blob Storage Engine initialized at '{}'",
             config.blob.path
         );
-        if let Ok(blob_engine) = crate::blobs::get_blob_engine() {
+        if let Ok(blob_engine) = axiom_blob::get_blob_engine() {
             let blob_maintenance_handle = tokio::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
                 loop {
