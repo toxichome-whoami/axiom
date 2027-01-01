@@ -57,6 +57,7 @@ impl MetadataStore {
         old_alias: Option<&str>,
     ) -> Result<(), String> {
         let conn = Self::get_conn().await?;
+        let key = super::database_crypto::get_or_create_key(&conn).await?;
 
         let lookup_alias = old_alias.unwrap_or(alias);
 
@@ -67,8 +68,10 @@ impl MetadataStore {
                 .await
                 .map_err(|e| format!("Database query error: {}", e))?;
             if let Ok(Some(row)) = rows.next().await {
-                row.get::<String>(0)
-                    .map_err(|e| format!("Failed to read existing url: {}", e))?
+                let stored: String = row
+                    .get(0)
+                    .map_err(|e| format!("Failed to read existing url: {}", e))?;
+                super::database_crypto::decrypt_url(&key, &stored)?
             } else {
                 return Err(
                     "Database connection URL cannot be empty for a new database".to_string()
@@ -88,7 +91,8 @@ impl MetadataStore {
             .map_err(|e| format!("Database query error: {}", e))?;
         while let Ok(Some(row)) = check_rows.next().await {
             let other_alias: String = row.get(0).unwrap_or_default();
-            let other_url: String = row.get(1).unwrap_or_default();
+            let other_stored: String = row.get(1).unwrap_or_default();
+            let other_url = super::database_crypto::decrypt_url(&key, &other_stored)?;
             if Self::urls_match(&other_url, &effective_url) {
                 return Err(format!(
                     "This database connection URL is already registered under alias '{}'",
@@ -131,12 +135,13 @@ impl MetadataStore {
             }
         }
 
+        let encrypted_url = super::database_crypto::encrypt_url(&key, &effective_url)?;
         conn.execute(
             "INSERT OR REPLACE INTO databases (alias, url, engine, pool_min, pool_max, created_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             libsql::params![
                 alias,
-                effective_url.as_str(),
+                encrypted_url.as_str(),
                 engine_dialect.as_str(),
                 pool_min.unwrap_or(1),
                 pool_max.unwrap_or(10),
@@ -222,6 +227,7 @@ impl MetadataStore {
     ///  - Invariant: Connection URL credentials are masked/skipped during serialization.
     pub async fn list_databases() -> Result<Vec<DatabaseRecord>, String> {
         let conn = Self::get_conn().await?;
+        let key = super::database_crypto::get_or_create_key(&conn).await?;
         let mut rows = conn
             .query(
                 "SELECT alias, url, engine, pool_min, pool_max, created_at FROM databases ORDER BY alias ASC",
@@ -233,7 +239,8 @@ impl MetadataStore {
         let mut databases = Vec::new();
         while let Ok(Some(row)) = rows.next().await {
             let alias: String = row.get(0).map_err(|e| e.to_string())?;
-            let url: String = row.get(1).map_err(|e| e.to_string())?;
+            let stored_url: String = row.get(1).map_err(|e| e.to_string())?;
+            let url = super::database_crypto::decrypt_url(&key, &stored_url)?;
             let engine: String = row.get(2).map_err(|e| e.to_string())?;
             let pool_min: i64 = row.get(3).unwrap_or(1);
             let pool_max: i64 = row.get(4).unwrap_or(10);
@@ -249,6 +256,37 @@ impl MetadataStore {
             });
         }
         Ok(databases)
+    }
+
+    /// Encrypts any legacy plaintext database URLs already stored in SQLite.
+    pub(super) async fn migrate_plaintext_database_urls(conn: &libsql::Connection) -> Result<(), String> {
+        let key = super::database_crypto::get_or_create_key(conn).await?;
+        let mut rows = conn
+            .query("SELECT alias, url FROM databases", ())
+            .await
+            .map_err(|e| format!("Failed to query databases for encryption migration: {}", e))?;
+
+        let mut pending = Vec::new();
+        while let Ok(Some(row)) = rows.next().await {
+            let alias: String = row.get(0).map_err(|e| e.to_string())?;
+            let stored_url: String = row.get(1).map_err(|e| e.to_string())?;
+            if !super::database_crypto::is_encrypted_url(&stored_url) {
+                pending.push((alias, stored_url));
+            }
+        }
+        drop(rows);
+
+        for (alias, stored_url) in pending {
+            let encrypted_url = super::database_crypto::encrypt_url(&key, &stored_url)?;
+            conn.execute(
+                "UPDATE databases SET url = ?1 WHERE alias = ?2",
+                libsql::params![encrypted_url, alias.as_str()],
+            )
+            .await
+            .map_err(|e| format!("Failed to encrypt database URL for '{}': {}", alias, e))?;
+            tracing::info!("Encrypted legacy plaintext database URL for alias '{}'", alias);
+        }
+        Ok(())
     }
 
     // ─── Human User (Admin) Management ─────────────────────────────────────

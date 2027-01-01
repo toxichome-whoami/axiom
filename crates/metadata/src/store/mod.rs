@@ -53,6 +53,7 @@ mod api_keys;
 mod audit_secrets;
 mod bans;
 mod cluster;
+mod database_crypto;
 mod databases;
 mod init;
 mod roles;

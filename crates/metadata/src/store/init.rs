@@ -52,6 +52,9 @@ impl MetadataStore {
         // Initialize schema tables
         Self::create_tables(&conn).await?;
 
+        // Encrypt any legacy plaintext database URLs before serving traffic
+        Self::migrate_plaintext_database_urls(&conn).await?;
+
         let _ = METADATA_CONN.set(Arc::new(Mutex::new(conn)));
 
         // Spawn background lock-free audit ingestion worker
@@ -359,6 +362,7 @@ impl MetadataStore {
         }
 
         // 3. Load database configurations
+        let db_key = super::database_crypto::get_or_create_key(&conn).await?;
         let mut dbs_map: HashMap<String, DatabaseSnapshot> = HashMap::new();
         let mut db_rows = conn
             .query(
@@ -370,7 +374,8 @@ impl MetadataStore {
 
         while let Ok(Some(row)) = db_rows.next().await {
             let alias: String = row.get(0).map_err(|e| e.to_string())?;
-            let url: String = row.get(1).map_err(|e| e.to_string())?;
+            let stored_url: String = row.get(1).map_err(|e| e.to_string())?;
+            let url = super::database_crypto::decrypt_url(&db_key, &stored_url)?;
             let engine: String = row.get(2).map_err(|e| e.to_string())?;
             let pool_min: i64 = row.get(3).unwrap_or(1);
             let pool_max: i64 = row.get(4).unwrap_or(10);
