@@ -68,14 +68,11 @@ pub async fn run() -> Result<bool, Box<dyn std::error::Error>> {
                 "db",
                 "blob",
                 "cluster",
-                "mcp",
                 "cache",
                 "audit",
                 "health",
-                "metrics",
                 "doctor",
-                "config",
-                "completions"
+                "config"
             ],
             "docs": "https://github.com/Toxichome/axiom"
         });
@@ -88,8 +85,8 @@ pub async fn run() -> Result<bool, Box<dyn std::error::Error>> {
                 "Axiom CLI v{} — High-Performance API Gateway & Data Platform",
                 env!("CARGO_PKG_VERSION")
             );
-            println!("Unified data federation, distributed blob storage, cluster mesh, and Model Context Protocol (MCP) server.");
-            println!("Run 'axiom --help' for full subcommand documentation or 'axiom completions <shell>' for autocompletion.");
+            println!("Unified data federation, distributed blob storage, and cluster mesh.");
+            println!("Run 'axiom --help' for full subcommand documentation.");
         }
         return Ok(true);
     }

@@ -9,7 +9,6 @@ pub mod cluster;
 pub mod config;
 pub mod db;
 pub mod key;
-pub mod mcp;
 pub mod role;
 pub mod server;
 pub mod user;
@@ -20,7 +19,6 @@ pub use cluster::ClusterCommands;
 pub use config::ConfigCommands;
 pub use db::DbCommands;
 pub use key::KeyCommands;
-pub use mcp::McpCommands;
 pub use role::RoleCommands;
 pub use server::ServerArgs;
 pub use user::UserCommands;
@@ -61,15 +59,10 @@ SECURITY & ACCESS:
 OPERATIONS & DIAGNOSTICS:
   doctor       Diagnose system environment, ports, and database reachability
   health       Check server health and status (alias: status)
-  metrics      Dump Prometheus exposition metrics
   cache        Cache engine inspection and cache flush/purge (aliases: clear, purge)
   cluster      Cluster mesh topology, peer nodes, and latency ping
   reload       Force dynamic reload and synchronization of metadata snapshots
   config       Configuration initialization, conversion (.env), and inspection
-
-INTEGRATIONS & UTILITIES:
-  mcp          Model Context Protocol (MCP) tool execution, discovery, and stdio bridge
-  completions  Generate shell completion scripts (bash, zsh, fish, powershell, elvish)
   help         Print this message or the help of the given subcommand(s)
 
 Options:
@@ -172,9 +165,6 @@ pub enum Commands {
     #[command(alias = "status")]
     Health,
 
-    /// Dump Prometheus exposition metrics
-    Metrics,
-
     /// Diagnose system environment and database reachability
     Doctor,
 
@@ -190,17 +180,6 @@ pub enum Commands {
         command: ConfigCommands,
     },
 
-    /// Model Context Protocol (MCP) tool execution, discovery, and stdio bridge
-    Mcp {
-        #[command(subcommand)]
-        command: McpCommands,
-    },
-
-    /// Generate shell completion scripts (bash, zsh, fish, powershell, elvish)
-    Completions {
-        #[arg(value_enum, help = "Target shell")]
-        shell: clap_complete::Shell,
-    },
 }
 
 #[cfg(test)]
@@ -389,13 +368,6 @@ mod tests {
             }
             _ => panic!("Expected Db Test command"),
         }
-    }
-
-    #[test]
-    fn test_cli_parse_metrics() {
-        let args = ["axiom", "metrics"];
-        let cli = Cli::try_parse_from(args).expect("Failed to parse metrics");
-        assert!(matches!(cli.command, Some(Commands::Metrics)));
     }
 
     #[test]
@@ -596,64 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cli_parse_mcp_commands() {
-        let tools_args = ["axiom", "mcp", "tools"];
-        let tools_cli = Cli::try_parse_from(tools_args).expect("Failed to parse mcp tools");
-        assert!(matches!(
-            tools_cli.command,
-            Some(Commands::Mcp {
-                command: McpCommands::Tools
-            })
-        ));
-
-        let call_args = [
-            "axiom",
-            "mcp",
-            "call",
-            "db_query",
-            "-a",
-            "{\"database\":\"main\",\"query\":\"SELECT 1\"}",
-        ];
-        let call_cli = Cli::try_parse_from(call_args).expect("Failed to parse mcp call");
-        match call_cli.command {
-            Some(Commands::Mcp {
-                command:
-                    McpCommands::Call {
-                        tool,
-                        tool_flag,
-                        args,
-                    },
-            }) => {
-                assert_eq!(tool.or(tool_flag).as_deref(), Some("db_query"));
-                assert_eq!(
-                    args,
-                    Some("{\"database\":\"main\",\"query\":\"SELECT 1\"}".to_string())
-                );
-            }
-            _ => panic!("Expected Mcp Call command"),
-        }
-
-        let serve_args = ["axiom", "mcp", "serve"];
-        let serve_cli = Cli::try_parse_from(serve_args).expect("Failed to parse mcp serve");
-        assert!(matches!(
-            serve_cli.command,
-            Some(Commands::Mcp {
-                command: McpCommands::Serve { stdio: true }
-            })
-        ));
-    }
-
-    #[test]
-    fn test_cli_parse_completions_and_brief() {
-        let comp_args = ["axiom", "completions", "bash"];
-        let comp_cli = Cli::try_parse_from(comp_args).expect("Failed to parse completions");
-        assert!(matches!(
-            comp_cli.command,
-            Some(Commands::Completions {
-                shell: clap_complete::Shell::Bash
-            })
-        ));
-
+    fn test_cli_parse_brief() {
         let brief_args = ["axiom", "--brief"];
         let brief_cli = Cli::try_parse_from(brief_args).expect("Failed to parse --brief");
         assert!(brief_cli.brief);

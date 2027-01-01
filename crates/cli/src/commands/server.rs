@@ -1,5 +1,5 @@
 /*
- * Diagnostics, setup, health, and metrics command handlers.
+ * Diagnostics, setup, and health command handlers.
  * Owned by: crates/cli
  */
 
@@ -187,7 +187,7 @@ pub(crate) async fn run_doctor(
 }
 
 
-// ─── Server, Setup, Health, and Metrics Command Handlers ───────────────────
+// ─── Server, Setup, and Health Command Handlers ────────────────────────────
 
 /// Displays setup guidance for bootstrapping the gateway and first admin.
 pub(crate) async fn handle_setup_command(
@@ -283,15 +283,3 @@ pub(crate) async fn handle_health_command(
     Ok(())
 }
 
-/// Fetches Prometheus metrics text and renders it in the requested format.
-pub(crate) async fn handle_metrics_command(
-    client: AdminClient,
-    format: OutputFormat,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let metrics = client.get_metrics().await?;
-    let payload = serde_json::json!({ "metrics": metrics });
-    render_output(format, &payload, |_| {
-        print!("{}", metrics);
-    })?;
-    Ok(())
-}

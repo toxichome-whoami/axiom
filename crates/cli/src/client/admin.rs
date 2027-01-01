@@ -1,5 +1,5 @@
 /*
- * Admin API methods for status, keys, roles, databases, cache, metrics, auth, and users.
+ * Admin API methods for status, keys, roles, databases, cache, auth, and users.
  * Owned by: crates/cli
  */
 
@@ -199,26 +199,6 @@ impl AdminClient {
             .await
     }
 
-    /// Fetches Prometheus exposition format metrics text.
-    pub async fn get_metrics(&self) -> Result<String, String> {
-        let url = format!("{}/metrics", self.base_url);
-        let mut req = self.client.get(&url);
-        if let Some(ref key) = self.auth_key {
-            req = req.header("X-Axiom-Key", key);
-        }
-        let res = req
-            .send()
-            .await
-            .map_err(|e| format!("Network request to '{}' failed: {}", url, e))?;
-
-        if !res.status().is_success() {
-            return Err(format!("Server returned HTTP {}", res.status().as_u16()));
-        }
-
-        res.text()
-            .await
-            .map_err(|e| format!("Failed to read metrics response from '{}': {}", url, e))
-    }
 
     /// Triggers an immediate reload of the dynamic metadata store and ArcSwap snapshot.
     pub async fn reload_metadata(&self) -> Result<Value, String> {

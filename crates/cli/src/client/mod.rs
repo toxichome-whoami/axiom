@@ -8,7 +8,6 @@ mod blob;
 mod cluster;
 mod db;
 mod http;
-mod mcp;
 pub mod models;
 
 pub use models::AdminClient;

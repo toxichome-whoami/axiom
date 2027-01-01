@@ -67,12 +67,6 @@ pub(crate) async fn dispatch(
             Ok(true)
         }
 
-        Some(Commands::Metrics) => {
-            let client = AdminClient::new(&cli.url, cli.key);
-            commands::server::handle_metrics_command(client, format).await?;
-            Ok(true)
-        }
-
         Some(Commands::Doctor) => {
             commands::server::run_doctor(&cli.url, format).await?;
             Ok(true)
@@ -89,17 +83,6 @@ pub(crate) async fn dispatch(
             Ok(true)
         }
 
-        Some(Commands::Mcp { command }) => {
-            let client = AdminClient::new(&cli.url, cli.key);
-            commands::mcp::handle_mcp_command(client, command, format).await?;
-            Ok(true)
-        }
-
-        Some(Commands::Completions { shell }) => {
-            let mut cmd = <Cli as clap::CommandFactory>::command();
-            clap_complete::generate(shell, &mut cmd, "axiom", &mut std::io::stdout());
-            Ok(true)
-        }
     };
 
     dispatch_result

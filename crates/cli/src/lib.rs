@@ -12,7 +12,7 @@ pub mod commands;
 
 pub use cli::args::{
     cli_styles, BlobCommands, BlobNsCommands, CacheCommands, Cli, ClusterCommands, Commands,
-    ConfigCommands, DbCommands, KeyCommands, McpCommands, RoleCommands, ServerArgs, UserCommands,
+    ConfigCommands, DbCommands, KeyCommands, RoleCommands, ServerArgs, UserCommands,
     ROOT_HELP_TEMPLATE,
 };
 pub use cli::run;
