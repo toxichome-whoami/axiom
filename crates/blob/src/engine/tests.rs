@@ -939,10 +939,7 @@ async fn test_versioning_quota_and_namespace_delete_cleanup() {
         .update_namespace(ns, None, None, None, None, Some(true))
         .unwrap();
 
-    let v1 = engine
-        .put(ns, "doc.bin", None, &[1u8; 20])
-        .await
-        .unwrap();
+    let v1 = engine.put(ns, "doc.bin", None, &[1u8; 20]).await.unwrap();
     let info = engine.get_namespace(ns).unwrap().unwrap();
     assert_eq!(info.total_bytes, 20);
 
@@ -956,10 +953,7 @@ async fn test_versioning_quota_and_namespace_delete_cleanup() {
     engine
         .update_namespace(ns, None, Some(Some(50)), None, None, None)
         .unwrap();
-    let v2 = engine
-        .put(ns, "doc.bin", None, &[2u8; 20])
-        .await
-        .unwrap();
+    let v2 = engine.put(ns, "doc.bin", None, &[2u8; 20]).await.unwrap();
     let info = engine.get_namespace(ns).unwrap().unwrap();
     assert_eq!(info.total_bytes, 40);
 
@@ -995,14 +989,8 @@ async fn test_purge_all_versions_keeps_current() {
     engine
         .update_namespace(ns, None, None, None, None, Some(true))
         .unwrap();
-    let v1 = engine
-        .put(ns, "doc.bin", None, &[3u8; 20])
-        .await
-        .unwrap();
-    let v2 = engine
-        .put(ns, "doc.bin", None, &[4u8; 20])
-        .await
-        .unwrap();
+    let v1 = engine.put(ns, "doc.bin", None, &[3u8; 20]).await.unwrap();
+    let v2 = engine.put(ns, "doc.bin", None, &[4u8; 20]).await.unwrap();
 
     let (purged, freed) = engine.purge_versions(ns).await.unwrap();
     assert_eq!(purged, 1);
