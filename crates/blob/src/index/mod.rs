@@ -155,7 +155,7 @@ impl BlobIndex {
         Some((ns, key, version_id))
     }
 
-    fn namespace_versioning_enabled(&self, namespace: &str) -> Result<bool, BlobError> {
+    pub fn namespace_versioning_enabled(&self, namespace: &str) -> Result<bool, BlobError> {
         if let Some(slice) = self.namespaces_keyspace.get(namespace.as_bytes())? {
             if let Ok(rec) = serde_json::from_slice::<NamespaceRecord>(&slice) {
                 return Ok(rec.versioning);

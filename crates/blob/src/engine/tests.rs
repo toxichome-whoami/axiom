@@ -928,6 +928,85 @@ async fn test_object_versioning_flow() {
 }
 
 #[tokio::test]
+async fn test_versioning_quota_and_namespace_delete_cleanup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = BlobEngine::new(tmp.path(), 8, 1024 * 1024, false)
+        .await
+        .unwrap();
+    let ns = "ver-quota-ns";
+    engine.create_namespace(ns, Some(30), false).unwrap();
+    engine
+        .update_namespace(ns, None, None, None, None, Some(true))
+        .unwrap();
+
+    let v1 = engine.put(ns, "doc.bin", None, &vec![1u8; 20]).await.unwrap();
+    let info = engine.get_namespace(ns).unwrap().unwrap();
+    assert_eq!(info.total_bytes, 20);
+
+    // The archived copy still counts toward quota after an overwrite.
+    let err = engine
+        .put(ns, "doc.bin", None, &vec![2u8; 20])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BlobError::QuotaExceeded { .. }));
+
+    engine
+        .update_namespace(ns, None, Some(Some(50)), None, None, None)
+        .unwrap();
+    let v2 = engine.put(ns, "doc.bin", None, &vec![2u8; 20]).await.unwrap();
+    let info = engine.get_namespace(ns).unwrap().unwrap();
+    assert_eq!(info.total_bytes, 40);
+
+    // Rollback creates a new current version and must also respect the quota.
+    let restore_err = engine
+        .restore_version(ns, "doc.bin", v1.version_id.as_deref().unwrap())
+        .await
+        .unwrap_err();
+    assert!(matches!(restore_err, BlobError::QuotaExceeded { .. }));
+
+    // Delete keeps both archived versions counted, but drops current object count.
+    assert!(engine.delete(ns, "doc.bin").await.unwrap());
+    let info = engine.get_namespace(ns).unwrap().unwrap();
+    assert_eq!(info.total_objects, 0);
+    assert_eq!(info.total_bytes, 40);
+
+    // Namespace delete purges versions and removes physical files when refs hit zero.
+    engine.delete_namespace(ns).await.unwrap();
+    assert!(engine.get_namespace(ns).unwrap().is_none());
+    assert!(engine.list_versions(ns, "doc.bin").unwrap().is_empty());
+    assert!(!engine.store.exists(&v1.hash).await);
+    assert!(!engine.store.exists(&v2.hash).await);
+}
+
+#[tokio::test]
+async fn test_purge_all_versions_keeps_current() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = BlobEngine::new(tmp.path(), 8, 1024 * 1024, false)
+        .await
+        .unwrap();
+    let ns = "purge-versions-ns";
+    engine.create_namespace(ns, Some(100), false).unwrap();
+    engine
+        .update_namespace(ns, None, None, None, None, Some(true))
+        .unwrap();
+    let v1 = engine.put(ns, "doc.bin", None, &vec![3u8; 20]).await.unwrap();
+    let v2 = engine.put(ns, "doc.bin", None, &vec![4u8; 20]).await.unwrap();
+
+    let (purged, freed) = engine.purge_versions(ns).await.unwrap();
+    assert_eq!(purged, 1);
+    assert_eq!(freed, 20);
+
+    let info = engine.get_namespace(ns).unwrap().unwrap();
+    assert_eq!(info.total_objects, 1);
+    assert_eq!(info.total_bytes, 20);
+    assert!(!engine.store.exists(&v1.hash).await);
+    assert!(engine.store.exists(&v2.hash).await);
+    let (_, current) = engine.get_bytes(ns, "doc.bin").await.unwrap();
+    assert_eq!(current, vec![4u8; 20]);
+    assert_eq!(engine.list_versions(ns, "doc.bin").unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn test_object_tags() {
     let tmp = tempfile::tempdir().unwrap();
     let engine = BlobEngine::new(tmp.path(), 64, 1024 * 1024, true)

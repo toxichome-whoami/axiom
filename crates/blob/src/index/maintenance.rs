@@ -109,13 +109,19 @@ impl BlobIndex {
             }
         }
 
-        // Archived versions also hold content references, but they do not count
-        // toward current namespace object/byte counters.
+        // Archived versions also hold content references and count toward namespace bytes.
+        // They do not count toward the current object count.
         for guard in self.versions_keyspace.iter() {
-            let (_, raw_val) = guard.into_inner()?;
+            let (raw_key, raw_val) = guard.into_inner()?;
             let Ok(meta) = serde_json::from_slice::<BlobMetadata>(&raw_val) else {
                 continue;
             };
+            if let Some((ns, _, _)) = Self::parse_version_key(&raw_key) {
+                let ns_entry = expected_ns.entry(ns).or_insert((0, 0));
+                if !meta.is_delete_marker && !meta.hash.is_empty() {
+                    ns_entry.1 += meta.size;
+                }
+            }
             if meta.is_delete_marker || meta.hash.is_empty() {
                 continue;
             }

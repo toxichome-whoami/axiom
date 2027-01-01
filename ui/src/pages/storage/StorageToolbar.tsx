@@ -20,6 +20,7 @@ import {
   Link as LinkIcon,
   Filter,
   Check,
+  History,
 } from "lucide-react";
 import {
   StorageViewMode,
@@ -62,6 +63,8 @@ export interface StorageToolbarProps {
   totalActiveTickets?: number;
   filterActiveLinksOnly?: boolean;
   onToggleFilterActiveLinks?: () => void;
+  deletedCount?: number;
+  onOpenDeleted?: () => void;
 }
 
 const FILE_TYPE_OPTIONS: Array<{ id: StorageTypeFilter; label: string }> = [
@@ -101,6 +104,8 @@ export function StorageToolbar({
   totalActiveTickets,
   filterActiveLinksOnly,
   onToggleFilterActiveLinks,
+  deletedCount = 0,
+  onOpenDeleted,
 }: StorageToolbarProps) {
   const [dragOverTargetKey, setDragOverTargetKey] = useState<string | null>(
     null,
@@ -442,6 +447,20 @@ export function StorageToolbar({
             <span className="hidden md:inline">Table</span>
           </button>
         </div>
+
+        {onOpenDeleted && (
+          <button
+            type="button"
+            onClick={onOpenDeleted}
+            title="Show deleted files with saved versions"
+            className="flex items-center justify-center gap-1.5 h-8 px-2.5 rounded-[6px] bg-[#141414] hover:bg-[#1c1c1c] text-[#8c8c8c] hover:text-white border border-[#262626] hover:border-[#383838] transition-colors cursor-pointer shrink-0"
+          >
+            <History className="w-4 h-4" />
+            <span className="text-[12.5px] font-medium">
+              Deleted{deletedCount > 0 ? ` (${deletedCount})` : ""}
+            </span>
+          </button>
+        )}
 
         {/* Inspector Panel Toggle Button */}
         <button

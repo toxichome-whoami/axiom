@@ -23,6 +23,7 @@ import {
   Tag,
   History,
   Plus,
+  Pencil,
 } from "lucide-react";
 import { StorageItem } from "./types";
 import { BlobVersionEntry, NamespaceInfo, NamespaceUsage } from "../../types";
@@ -52,6 +53,7 @@ export interface StorageDetailsPanelProps {
   copiedKey: string | null;
   isCurrentFolderOverview?: boolean;
   onDataChanged?: () => void | Promise<void>;
+  embedded?: boolean;
 }
 
 export function StorageDetailsPanel({
@@ -76,6 +78,7 @@ export function StorageDetailsPanel({
   copiedKey,
   isCurrentFolderOverview = false,
   onDataChanged,
+  embedded = false,
 }: StorageDetailsPanelProps) {
   const [tags, setTags] = useState<Record<string, string>>({});
   const [tagKey, setTagKey] = useState("");
@@ -83,14 +86,23 @@ export function StorageDetailsPanel({
   const [tagsLoading, setTagsLoading] = useState(false);
   const [tagsSaving, setTagsSaving] = useState(false);
   const [tagsError, setTagsError] = useState<string | null>(null);
+  const [editingTagKey, setEditingTagKey] = useState<string | null>(null);
+  const [editTagKeyValue, setEditTagKeyValue] = useState("");
+  const [editTagValue, setEditTagValue] = useState("");
 
   const [versions, setVersions] = useState<BlobVersionEntry[]>([]);
   const [versionsLoading, setVersionsLoading] = useState(false);
   const [versionsError, setVersionsError] = useState<string | null>(null);
   const [busyVersionId, setBusyVersionId] = useState<string | null>(null);
+  const [restoringVersionId, setRestoringVersionId] = useState<string | null>(
+    null,
+  );
 
   const selectedFileKey =
     selectedItem && selectedItem.type === "file" ? selectedItem.fullKey : null;
+  const selectedFileHash =
+    selectedItem && selectedItem.type === "file" ? selectedItem.hash : undefined;
+  const versioningEnabled = Boolean(currentNsInfo?.versioning);
 
   useEffect(() => {
     if (!isOpen || !selectedFileKey) {
@@ -107,6 +119,7 @@ export function StorageDetailsPanel({
     setVersions([]);
     setTagsError(null);
     setVersionsError(null);
+    setEditingTagKey(null);
     setTagsLoading(true);
     setVersionsLoading(true);
     api
@@ -140,7 +153,7 @@ export function StorageDetailsPanel({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, activeNamespace, selectedFileKey]);
+  }, [isOpen, activeNamespace, selectedFileKey, selectedFileHash]);
 
   const reloadVersions = async () => {
     if (!selectedFileKey) return;
@@ -154,8 +167,10 @@ export function StorageDetailsPanel({
     }
   };
 
-  const saveTags = async (nextTags: Record<string, string>) => {
-    if (!selectedFileKey) return;
+  const saveTags = async (
+    nextTags: Record<string, string>,
+  ): Promise<boolean> => {
+    if (!selectedFileKey) return false;
     setTagsSaving(true);
     setTagsError(null);
     try {
@@ -167,8 +182,10 @@ export function StorageDetailsPanel({
       const saved = meta.tags || nextTags;
       setTags(saved);
       await onDataChanged?.();
+      return true;
     } catch (err: unknown) {
       setTagsError(err instanceof Error ? err.message : "Failed to save tags");
+      return false;
     } finally {
       setTagsSaving(false);
     }
@@ -177,9 +194,34 @@ export function StorageDetailsPanel({
   const handleAddTag = async () => {
     const k = tagKey.trim();
     if (!k) return;
-    await saveTags({ ...tags, [k]: tagValue });
-    setTagKey("");
-    setTagValue("");
+    const ok = await saveTags({ ...tags, [k]: tagValue });
+    if (ok) {
+      setTagKey("");
+      setTagValue("");
+    }
+  };
+
+  const startEditTag = (key: string, value: string) => {
+    setEditingTagKey(key);
+    setEditTagKeyValue(key);
+    setEditTagValue(value);
+    setTagsError(null);
+  };
+
+  const cancelEditTag = () => {
+    setEditingTagKey(null);
+    setEditTagKeyValue("");
+    setEditTagValue("");
+  };
+
+  const handleSaveEditTag = async (originalKey: string) => {
+    const k = editTagKeyValue.trim();
+    if (!k) return;
+    const next = { ...tags };
+    if (originalKey !== k) delete next[originalKey];
+    next[k] = editTagValue;
+    const ok = await saveTags(next);
+    if (ok) cancelEditTag();
   };
 
   const handleRemoveTag = async (key: string) => {
@@ -211,6 +253,29 @@ export function StorageDetailsPanel({
       );
     } finally {
       setBusyVersionId(null);
+    }
+  };
+
+  const handleRestoreVersion = async (versionId: string) => {
+    if (!selectedFileKey) return;
+    if (
+      !window.confirm(
+        "Roll back to this version? It becomes the new current object.",
+      )
+    )
+      return;
+    setRestoringVersionId(versionId);
+    setVersionsError(null);
+    try {
+      await api.restoreBlobVersion(activeNamespace, selectedFileKey, versionId);
+      await reloadVersions();
+      await onDataChanged?.();
+    } catch (err: unknown) {
+      setVersionsError(
+        err instanceof Error ? err.message : "Failed to roll back version",
+      );
+    } finally {
+      setRestoringVersionId(null);
     }
   };
 
@@ -270,7 +335,9 @@ export function StorageDetailsPanel({
             {selectedItem
               ? selectedItem.type === "folder"
                 ? `Directory · ${selectedItem.itemCount || 0} objects`
-                : `${activeNamespace} · ${formatBytes(selectedItem.size || 0)}`
+                : selectedItem.isDeleted
+                  ? `${activeNamespace} · Deleted`
+                  : `${activeNamespace} · ${formatBytes(selectedItem.size || 0)}`
               : "Namespace Overview"}
           </div>
         </div>
@@ -309,7 +376,14 @@ export function StorageDetailsPanel({
 
               {/* Quick Action Buttons */}
               <div className="-mx-4 px-4 w-[calc(100%+2rem)] mt-3.5 pt-3.5 border-t border-[#1f1f1f] grid grid-cols-2 gap-2 font-sans">
-                {selectedItem.type === "file" && onPreview && (
+                {selectedItem.isDeleted && (
+                  <div className="col-span-2 text-[12px] text-[#8c8c8c] leading-relaxed text-left">
+                    This file is deleted. Its old versions remain below.
+                  </div>
+                )}
+                {selectedItem.type === "file" &&
+                  !selectedItem.isDeleted &&
+                  onPreview && (
                   <button
                     type="button"
                     onClick={() => onPreview(selectedItem)}
@@ -320,7 +394,8 @@ export function StorageDetailsPanel({
                   </button>
                 )}
 
-                {selectedItem.type === "file" && (
+                {selectedItem.type === "file" &&
+                  !selectedItem.isDeleted && (
                   <button
                     type="button"
                     onClick={() => onDownload(selectedItem.fullKey)}
@@ -331,7 +406,9 @@ export function StorageDetailsPanel({
                   </button>
                 )}
 
-                {selectedItem.type === "file" && onShare && (
+                {selectedItem.type === "file" &&
+                  !selectedItem.isDeleted &&
+                  onShare && (
                   <button
                     type="button"
                     onClick={() => onShare(selectedItem)}
@@ -342,7 +419,7 @@ export function StorageDetailsPanel({
                   </button>
                 )}
 
-                {onOpenMove && (
+                {onOpenMove && !selectedItem.isDeleted && (
                   <button
                     type="button"
                     onClick={() => onOpenMove(selectedItem)}
@@ -353,7 +430,7 @@ export function StorageDetailsPanel({
                   </button>
                 )}
 
-                {onOpenCopy && (
+                {onOpenCopy && !selectedItem.isDeleted && (
                   <button
                     type="button"
                     onClick={() => onOpenCopy(selectedItem)}
@@ -364,7 +441,7 @@ export function StorageDetailsPanel({
                   </button>
                 )}
 
-                {onDelete && (
+                {onDelete && !selectedItem.isDeleted && (
                   <button
                     type="button"
                     onClick={() => onDelete(selectedItem)}
@@ -517,6 +594,21 @@ export function StorageDetailsPanel({
                   </span>
                 </div>
 
+                {selectedItem.type === "file" && (
+                  <div className="flex items-center justify-between px-3.5 py-2.5">
+                    <span className="text-[#8c8c8c]">Object Versioning</span>
+                    <span
+                      className={
+                        versioningEnabled
+                          ? "text-emerald-400 font-medium"
+                          : "text-[#8c8c8c]"
+                      }
+                    >
+                      {versioningEnabled ? "Enabled" : "Disabled"}
+                    </span>
+                  </div>
+                )}
+
                 {selectedItem.type === "file" && selectedItem.created_at && (
                   <div className="flex items-center justify-between px-3.5 py-2.5">
                     <span className="text-[#8c8c8c]">Uploaded</span>
@@ -531,7 +623,7 @@ export function StorageDetailsPanel({
             </div>
 
             {/* Tags (Files Only) */}
-            {selectedItem.type === "file" && (
+            {selectedItem.type === "file" && !selectedItem.isDeleted && (
               <div className="space-y-2">
                 <div className="flex items-center justify-between px-0.5">
                   <span className="text-[13.5px] font-medium text-white flex items-center gap-1.5 font-sans">
@@ -560,25 +652,82 @@ export function StorageDetailsPanel({
                     </div>
                   ) : (
                     <div className="space-y-1.5">
-                      {Object.entries(tags).map(([k, v]) => (
-                        <div
-                          key={k}
-                          className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-[6px] bg-[#0c0c0c] border border-[#1f1f1f]"
-                        >
-                          <span className="text-[12px] text-[#cccccc] break-all">
-                            <span className="text-[#8c8c8c]">{k}:</span> {v}
-                          </span>
-                          <button
-                            type="button"
-                            disabled={tagsSaving}
-                            onClick={() => handleRemoveTag(k)}
-                            title="Remove tag"
-                            className="text-[#777777] hover:text-rose-400 cursor-pointer shrink-0 disabled:opacity-40"
+                      {Object.entries(tags).map(([k, v]) =>
+                        editingTagKey === k ? (
+                          <div
+                            key={k}
+                            className="flex items-center gap-1.5 px-2 py-1.5 rounded-[6px] bg-[#0c0c0c] border border-[#383838]"
                           >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      ))}
+                            <input
+                              type="text"
+                              value={editTagKeyValue}
+                              onChange={(e) => setEditTagKeyValue(e.target.value)}
+                              placeholder="key"
+                              disabled={tagsSaving}
+                              className="w-[34%] h-7 px-2 rounded-[5px] bg-[#141414] border border-[#262626] focus:border-[#444444] text-[12px] text-white outline-none"
+                            />
+                            <input
+                              type="text"
+                              value={editTagValue}
+                              onChange={(e) => setEditTagValue(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") handleSaveEditTag(k);
+                                if (e.key === "Escape") cancelEditTag();
+                              }}
+                              placeholder="value"
+                              disabled={tagsSaving}
+                              className="flex-1 min-w-0 h-7 px-2 rounded-[5px] bg-[#141414] border border-[#262626] focus:border-[#444444] text-[12px] text-white outline-none"
+                            />
+                            <button
+                              type="button"
+                              disabled={!editTagKeyValue.trim() || tagsSaving}
+                              onClick={() => handleSaveEditTag(k)}
+                              title="Save tag"
+                              className="h-7 w-7 rounded-[5px] bg-[#1a1a1a] hover:bg-[#242424] border border-[#2a2a2a] text-emerald-400 flex items-center justify-center cursor-pointer shrink-0 disabled:opacity-40"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={tagsSaving}
+                              onClick={cancelEditTag}
+                              title="Cancel edit"
+                              className="h-7 w-7 rounded-[5px] bg-[#1a1a1a] hover:bg-[#242424] border border-[#2a2a2a] text-[#8c8c8c] hover:text-white flex items-center justify-center cursor-pointer shrink-0 disabled:opacity-40"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ) : (
+                          <div
+                            key={k}
+                            className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-[6px] bg-[#0c0c0c] border border-[#1f1f1f]"
+                          >
+                            <span className="text-[12px] text-[#cccccc] break-all text-left">
+                              <span className="text-[#8c8c8c]">{k}:</span> {v}
+                            </span>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                disabled={tagsSaving}
+                                onClick={() => startEditTag(k, v)}
+                                title="Edit tag"
+                                className="h-7 w-7 rounded-[5px] text-[#777777] hover:text-white hover:bg-[#1a1a1a] cursor-pointer flex items-center justify-center disabled:opacity-40"
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={tagsSaving}
+                                onClick={() => handleRemoveTag(k)}
+                                title="Remove tag"
+                                className="h-7 w-7 rounded-[5px] text-[#777777] hover:text-rose-400 hover:bg-[#1a1a1a] cursor-pointer flex items-center justify-center disabled:opacity-40"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        ),
+                      )}
                     </div>
                   )}
 
@@ -604,7 +753,7 @@ export function StorageDetailsPanel({
                       type="button"
                       disabled={!tagKey.trim() || tagsSaving}
                       onClick={handleAddTag}
-                      title="Add or update tag"
+                      title={tags[tagKey.trim()] !== undefined ? "Update tag" : "Add tag"}
                       className="h-8 w-8 rounded-[6px] bg-[#1a1a1a] hover:bg-[#242424] border border-[#2a2a2a] text-[#cccccc] hover:text-white flex items-center justify-center cursor-pointer shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       <Plus className="w-3.5 h-3.5" />
@@ -635,7 +784,15 @@ export function StorageDetailsPanel({
                   </button>
                 </div>
 
-                <div className="rounded-[8px] bg-[#141414] border border-[#222222] divide-y divide-[#1f1f1f] font-sans">
+                {!versioningEnabled && (
+                  <div className="px-3 py-2 rounded-[8px] bg-[#141414] border border-[#222222] text-[11.5px] text-[#8c8c8c] font-sans leading-relaxed">
+                    Versioning is off for this namespace. Only the current
+                    object is listed. Enable it in Manage Namespace to keep
+                    older revisions.
+                  </div>
+                )}
+
+                <div className="rounded-[8px] bg-[#141414] border border-[#222222] divide-y divide-[#1f1f1f] font-sans max-h-72 overflow-y-auto">
                   {versionsLoading ? (
                     <div className="px-3 py-2.5 text-[12px] text-[#8c8c8c]">
                       Loading versions...
@@ -675,18 +832,60 @@ export function StorageDetailsPanel({
                             </div>
                           </div>
                           <div className="flex items-center gap-1 shrink-0">
-                            {!ver.is_delete_marker && (
+                            {ver.version_id && (
                               <button
                                 type="button"
-                                disabled={busyVersionId === ver.version_id}
                                 onClick={() =>
-                                  handleDownloadVersion(ver.version_id)
+                                  onCopyText(
+                                    ver.version_id,
+                                    `version-${ver.version_id}`,
+                                  )
                                 }
-                                title="Download this version"
-                                className="h-7 w-7 rounded-[6px] bg-[#1a1a1a] hover:bg-[#242424] border border-[#2a2a2a] text-[#cccccc] hover:text-white flex items-center justify-center cursor-pointer disabled:opacity-40"
+                                title="Copy version ID"
+                                className="h-7 w-7 rounded-[6px] bg-[#1a1a1a] hover:bg-[#242424] border border-[#2a2a2a] text-[#cccccc] hover:text-white flex items-center justify-center cursor-pointer"
                               >
-                                <Download className="w-3 h-3" />
+                                {copiedKey === `version-${ver.version_id}` ? (
+                                  <Check className="w-3 h-3 text-emerald-400" />
+                                ) : (
+                                  <Copy className="w-3 h-3" />
+                                )}
                               </button>
+                            )}
+                            {!ver.is_delete_marker && (
+                              <>
+                                {!ver.is_current && (
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      busyVersionId === ver.version_id ||
+                                      restoringVersionId === ver.version_id
+                                    }
+                                    onClick={() =>
+                                      handleRestoreVersion(ver.version_id)
+                                    }
+                                    title="Roll back to this version"
+                                    className="h-7 px-2 rounded-[6px] bg-[#1a1a1a] hover:bg-[#242424] border border-[#2a2a2a] text-[#cccccc] hover:text-white flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40"
+                                  >
+                                    <RefreshCw
+                                      className={`w-3 h-3 ${restoringVersionId === ver.version_id ? "animate-spin" : ""}`}
+                                    />
+                                    <span className="text-[11.5px]">
+                                      Rollback
+                                    </span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={busyVersionId === ver.version_id}
+                                  onClick={() =>
+                                    handleDownloadVersion(ver.version_id)
+                                  }
+                                  title="Download this version"
+                                  className="h-7 w-7 rounded-[6px] bg-[#1a1a1a] hover:bg-[#242424] border border-[#2a2a2a] text-[#cccccc] hover:text-white flex items-center justify-center cursor-pointer disabled:opacity-40"
+                                >
+                                  <Download className="w-3 h-3" />
+                                </button>
+                              </>
                             )}
                             <button
                               type="button"
@@ -859,26 +1058,27 @@ export function StorageDetailsPanel({
     </aside>
   );
 
+  if (embedded) return panel;
+
   return (
-    <>
-      {/* Mobile & Tablet Drawer Modal (< lg) */}
-      <div className="lg:hidden fixed inset-0 z-50 flex justify-end">
+    <div
+      className="fixed inset-0 z-50 overflow-hidden select-none font-sans"
+      role="dialog"
+      aria-modal="true"
+    >
+      <div
+        className="fixed inset-0 bg-black/70 backdrop-blur-xs transition-opacity animate-in fade-in duration-150"
+        onClick={onClose}
+        aria-hidden="true"
+      />
+      <div className="fixed inset-y-0 right-0 flex max-w-full pl-0 sm:pl-10 pointer-events-none font-sans">
         <div
-          className="fixed inset-0 bg-black/70 backdrop-blur-xs transition-opacity animate-in fade-in duration-150"
-          onClick={onClose}
-        />
-        <div className="relative w-full h-full sm:max-w-md z-10 animate-in slide-in-from-right duration-200">
+          className="pointer-events-auto w-full h-full max-w-full bg-[#0e0e0e] border-l border-[#222222] shadow-2xl flex flex-col animate-in slide-in-from-right duration-200 ease-out overflow-hidden"
+          style={{ width: width ? `${width}px` : undefined, maxWidth: "100vw" }}
+        >
           {panel}
         </div>
       </div>
-
-      {/* Desktop Inline Sidebar (>= lg) */}
-      <div
-        className="hidden lg:flex h-full shrink-0"
-        style={{ width: width ? `${width}px` : undefined }}
-      >
-        {panel}
-      </div>
-    </>
+    </div>
   );
 }

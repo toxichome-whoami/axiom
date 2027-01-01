@@ -38,8 +38,12 @@ pub fn get_router() -> Router {
         )
         .route("/objects/:namespace/verify/*key", post(verify_blob_handler))
         .route(
+            "/objects/:namespace/deleted",
+            get(list_deleted_blobs_handler).delete(purge_deleted_versions_handler),
+        )
+        .route(
             "/objects/:namespace/versions/*key",
-            get(list_versions_handler),
+            get(list_versions_handler).post(restore_version_handler),
         )
         .route(
             "/objects/:namespace/tags/*key",

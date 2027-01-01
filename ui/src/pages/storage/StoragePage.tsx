@@ -28,6 +28,7 @@ import {
   Files,
   CheckSquare,
   Copy,
+  Search,
 } from "lucide-react";
 import { api } from "../../api/client";
 import {
@@ -490,6 +491,7 @@ export function StoragePage() {
   const [newNsQuotaPreset, setNewNsQuotaPreset] = useState("unlimited");
   const [newNsCustomBytes, setNewNsCustomBytes] = useState("");
   const [newNsIsPublic, setNewNsIsPublic] = useState(false);
+  const [newNsVersioning, setNewNsVersioning] = useState(false);
   const [newNsCors, setNewNsCors] = useState("");
   const [isCreatingNs, setIsCreatingNs] = useState(false);
   const [showNewNsDiscardConfirm, setShowNewNsDiscardConfirm] = useState(false);
@@ -526,21 +528,36 @@ export function StoragePage() {
       newNsQuotaPreset !== "unlimited" ||
       newNsCustomBytes.trim() ||
       newNsIsPublic ||
+      newNsVersioning ||
       newNsCors.trim(),
     );
-  }, [newNsName, newNsQuotaPreset, newNsCustomBytes, newNsIsPublic, newNsCors]);
+  }, [
+    newNsName,
+    newNsQuotaPreset,
+    newNsCustomBytes,
+    newNsIsPublic,
+    newNsVersioning,
+    newNsCors,
+  ]);
+
+  const normalizeCors = (value: string) =>
+    value
+      .split(",")
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .join(",");
 
   const isManageNsDirty = useMemo(() => {
     if (!initialManageNsRef.current) return false;
     const init = initialManageNsRef.current;
     return (
-      editNsName.trim() !== init.name ||
+      editNsName.trim() !== init.name.trim() ||
       editNsIsPublic !== init.isPublic ||
       editNsVersioning !== init.versioning ||
-      editNsCors.trim() !== init.cors ||
+      normalizeCors(editNsCors) !== normalizeCors(init.cors) ||
       editNsQuotaPreset !== init.quotaPreset ||
       (editNsQuotaPreset === "custom" &&
-        editNsCustomBytes.trim() !== init.customBytes)
+        editNsCustomBytes.trim() !== init.customBytes.trim())
     );
   }, [
     editNsName,
@@ -560,6 +577,7 @@ export function StoragePage() {
       setNewNsQuotaPreset("unlimited");
       setNewNsCustomBytes("");
       setNewNsIsPublic(false);
+      setNewNsVersioning(false);
       setNewNsCors("");
     }
   }, [isNewNsDirty]);
@@ -578,6 +596,16 @@ export function StoragePage() {
     Record<string, "verifying" | "valid" | "invalid">
   >({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [deletedKeys, setDeletedKeys] = useState<string[]>([]);
+  const [deletedNextCursor, setDeletedNextCursor] = useState<string | null>(
+    null,
+  );
+  const [deletedTotal, setDeletedTotal] = useState(0);
+  const [deletedQuery, setDeletedQuery] = useState("");
+  const [deletedLoading, setDeletedLoading] = useState(false);
+  const [deletedLoadingMore, setDeletedLoadingMore] = useState(false);
+  const [isPurgingVersions, setIsPurgingVersions] = useState(false);
+  const [isDeletedOpen, setIsDeletedOpen] = useState(false);
 
   // Race condition guard for concurrent data loads
   const fetchGenRef = useRef(0);
@@ -790,9 +818,10 @@ export function StoragePage() {
 
         if (activeNs) {
           try {
-            const [listRes, usageRes] = await Promise.allSettled([
+            const [listRes, usageRes, deletedRes] = await Promise.allSettled([
               api.listBlobs(activeNs, undefined, undefined, 100),
               api.getBlobNamespaceUsage(activeNs),
+              api.listDeletedBlobs(activeNs),
             ]);
             if (curGen === fetchGenRef.current) {
               if (listRes.status === "fulfilled") {
@@ -808,12 +837,24 @@ export function StoragePage() {
               } else {
                 setNamespaceUsage(null);
               }
+              if (deletedRes.status === "fulfilled") {
+                setDeletedKeys(deletedRes.value.keys || []);
+                setDeletedNextCursor(deletedRes.value.next_cursor || null);
+                setDeletedTotal(deletedRes.value.total || 0);
+              } else {
+                setDeletedKeys([]);
+                setDeletedNextCursor(null);
+                setDeletedTotal(0);
+              }
             }
           } catch {
             if (curGen === fetchGenRef.current) {
               setBlobs([]);
               setNextCursor(null);
               setNamespaceUsage(null);
+              setDeletedKeys([]);
+              setDeletedNextCursor(null);
+              setDeletedTotal(0);
             }
           }
         } else {
@@ -821,6 +862,9 @@ export function StoragePage() {
             setBlobs([]);
             setNextCursor(null);
             setNamespaceUsage(null);
+            setDeletedKeys([]);
+            setDeletedNextCursor(null);
+            setDeletedTotal(0);
           }
         }
       } catch (err: unknown) {
@@ -840,6 +884,44 @@ export function StoragePage() {
     },
     [syncLocation],
   );
+
+  const fetchDeletedPage = useCallback(
+    async (query: string, cursor?: string, append = false) => {
+      if (!activeNamespace) return;
+      if (append) setDeletedLoadingMore(true);
+      else setDeletedLoading(true);
+      try {
+        const res = await api.listDeletedBlobs(
+          activeNamespace,
+          query.trim() || undefined,
+          cursor,
+          50,
+        );
+        setDeletedKeys((prev) =>
+          append ? [...prev, ...(res.keys || [])] : res.keys || [],
+        );
+        setDeletedNextCursor(res.next_cursor || null);
+        setDeletedTotal(res.total || 0);
+      } catch {
+        if (!append) {
+          setDeletedKeys([]);
+          setDeletedNextCursor(null);
+        }
+      } finally {
+        setDeletedLoading(false);
+        setDeletedLoadingMore(false);
+      }
+    },
+    [activeNamespace],
+  );
+
+  useEffect(() => {
+    if (!isDeletedOpen) return;
+    const timer = setTimeout(() => {
+      fetchDeletedPage(deletedQuery, undefined, false);
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [isDeletedOpen, deletedQuery, fetchDeletedPage]);
 
   useEffect(() => {
     loadDataRef.current = loadData;
@@ -1082,7 +1164,24 @@ export function StoragePage() {
 
   // Inspector item: use selectedItem if explicitly selected; otherwise, if user is inside a folder, derive folder item
   const inspectorItem = useMemo<StorageItem | null>(() => {
-    if (selectedItem) return selectedItem;
+    if (selectedItem) {
+      if (selectedItem.type === "file") {
+        const fresh = blobs.find((b) => b.key === selectedItem.fullKey);
+        if (fresh) {
+          return {
+            ...selectedItem,
+            isDeleted: false,
+            size: fresh.size,
+            inline: fresh.inline,
+            content_type: fresh.content_type,
+            hash: fresh.hash,
+            created_at: fresh.created_at,
+            rawBlob: fresh,
+          };
+        }
+      }
+      return selectedItem;
+    }
     if (currentPrefix) {
       const folderName =
         currentPrefix.replace(/\/$/, "").split("/").pop() || currentPrefix;
@@ -1096,7 +1195,7 @@ export function StoragePage() {
       };
     }
     return null;
-  }, [selectedItem, currentPrefix, folderItems.length, fileItems]);
+  }, [selectedItem, currentPrefix, folderItems.length, fileItems, blobs]);
 
   // Flattened list of all items currently rendered in explorer
   const allVisibleItems = useMemo(
@@ -2122,12 +2221,19 @@ export function StoragePage() {
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
-      await api.createBlobNamespace(name, maxBytes, newNsIsPublic, corsList);
+      await api.createBlobNamespace(
+        name,
+        maxBytes,
+        newNsIsPublic,
+        corsList,
+        newNsVersioning,
+      );
       setIsNewNsOpen(false);
       setNewNsName("");
       setNewNsQuotaPreset("unlimited");
       setNewNsCustomBytes("");
       setNewNsIsPublic(false);
+      setNewNsVersioning(false);
       setNewNsCors("");
       setActiveNamespace(name);
       setCurrentPrefix("");
@@ -2199,6 +2305,35 @@ export function StoragePage() {
     }
   };
 
+  const handlePurgeVersions = async () => {
+    if (!activeNamespace || !canDeleteBlob || isPurgingVersions) return;
+    if (
+      !window.confirm(
+        "Delete all saved versions and deleted files in this namespace? Current files stay. This cannot be undone.",
+      )
+    )
+      return;
+    setIsPurgingVersions(true);
+    try {
+      const res = await api.purgeBlobVersions(activeNamespace);
+      setDeletedKeys([]);
+      setDeletedNextCursor(null);
+      setDeletedTotal(0);
+      if (selectedItem?.isDeleted) {
+        setSelectedItem(null);
+        setSelectedKeys(new Set());
+      }
+      await loadData();
+      alert(
+        `Deleted ${res.purged_versions} versions and freed ${formatBytes(res.freed_bytes)}.`,
+      );
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : "Failed to delete versions");
+    } finally {
+      setIsPurgingVersions(false);
+    }
+  };
+
   // Capacity calculation
   const quotaUsedPercent = useMemo(() => {
     if (
@@ -2256,6 +2391,7 @@ export function StoragePage() {
           setNewNsQuotaPreset("unlimited");
           setNewNsCustomBytes("");
           setNewNsIsPublic(false);
+          setNewNsVersioning(false);
           setNewNsCors("");
           setIsNewNsOpen(true);
         }}
@@ -2285,12 +2421,12 @@ export function StoragePage() {
             setEditNsQuotaPreset(quotaPreset);
             setEditNsCustomBytes(customBytes);
             initialManageNsRef.current = {
-              name: ns.name,
+              name: ns.name.trim(),
               isPublic,
               versioning,
-              cors,
+              cors: normalizeCors(cors),
               quotaPreset,
-              customBytes,
+              customBytes: customBytes.trim(),
             };
             setManageNsTab("settings");
             setIsManageNsOpen(true);
@@ -2396,6 +2532,11 @@ export function StoragePage() {
           onToggleFilterActiveLinks={() =>
             setFilterActiveLinksOnly((prev) => !prev)
           }
+          deletedCount={deletedTotal}
+          onOpenDeleted={() => {
+            setDeletedQuery("");
+            setIsDeletedOpen(true);
+          }}
         />
 
         {/* Main Files/Folders View Area */}
@@ -2663,6 +2804,161 @@ export function StoragePage() {
           </div>
         )}
       </section>
+
+      {/* Deleted Files Modal */}
+      {isDeletedOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs font-sans select-none"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setIsDeletedOpen(false);
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md max-h-[70vh] rounded-[8px] bg-[#0c0c0c] border border-[#262626] p-5 shadow-2xl flex flex-col gap-4"
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-[15px] font-medium text-white tracking-tight">
+                  Deleted Files
+                  {deletedTotal > 0 && (
+                    <span className="ml-2 text-[12px] font-normal text-[#8c8c8c]">
+                      {deletedTotal} total
+                    </span>
+                  )}
+                </h3>
+                <p className="text-[12px] text-[#8c8c8c] mt-1">
+                  Files in {activeNamespace} with saved versions. Select a key
+                  to open its Versions panel.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsDeletedOpen(false)}
+                className="text-[#777777] hover:text-white cursor-pointer shrink-0"
+                title="Close"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1">
+                <Search className="w-3.5 h-3.5 text-[#777777] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={deletedQuery}
+                  onChange={(e) => setDeletedQuery(e.target.value)}
+                  placeholder="Search deleted files..."
+                  className="w-full h-8 pl-8 pr-2.5 rounded-[6px] bg-[#141414] border border-[#262626] focus:border-[#383838] text-[12.5px] text-white outline-none"
+                />
+              </div>
+              {deletedQuery && (
+                <button
+                  type="button"
+                  onClick={() => setDeletedQuery("")}
+                  className="h-8 px-2.5 rounded-[6px] bg-[#141414] border border-[#262626] text-[12px] text-[#8c8c8c] hover:text-white cursor-pointer shrink-0"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+
+            {deletedLoading && deletedKeys.length === 0 ? (
+              <div className="px-3 py-4 rounded-[8px] bg-[#141414] border border-[#222222] text-[12.5px] text-[#8c8c8c]">
+                Loading deleted files...
+              </div>
+            ) : deletedKeys.length === 0 ? (
+              <div className="px-3 py-4 rounded-[8px] bg-[#141414] border border-[#222222] text-[12.5px] text-[#8c8c8c]">
+                {deletedQuery.trim()
+                  ? "No deleted files match your search."
+                  : "No deleted files with saved versions."}
+              </div>
+            ) : (
+              <>
+                <div
+                  onScroll={(e) => {
+                    const el = e.currentTarget;
+                    if (
+                      deletedNextCursor &&
+                      !deletedLoadingMore &&
+                      el.scrollHeight - el.scrollTop - el.clientHeight < 80
+                    ) {
+                      fetchDeletedPage(
+                        deletedQuery,
+                        deletedNextCursor || undefined,
+                        true,
+                      );
+                    }
+                  }}
+                  className="overflow-y-auto max-h-[42vh] rounded-[8px] bg-[#141414] border border-[#222222] divide-y divide-[#1f1f1f]"
+                >
+                  {deletedKeys.map((key) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => {
+                        const item: StorageItem = {
+                          id: `deleted-${key}`,
+                          type: "file",
+                          name: key.split("/").pop() || key,
+                          fullKey: key,
+                          isDeleted: true,
+                        };
+                        setSelectedItem(item);
+                        setSelectedKeys(new Set([key]));
+                        lastFocusedKeyRef.current = key;
+                        setIsDetailsOpen(true);
+                        setIsDeletedOpen(false);
+                      }}
+                      className="w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-[#1a1a1a] transition-colors cursor-pointer"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[13px] text-white truncate">
+                          {key.split("/").pop() || key}
+                        </div>
+                        <div className="text-[11.5px] text-[#777777] truncate font-mono">
+                          {key}
+                        </div>
+                      </div>
+                      <span className="text-[12px] text-sky-400 shrink-0">
+                        View versions
+                      </span>
+                    </button>
+                  ))}
+                </div>
+                {deletedNextCursor && (
+                  <button
+                    type="button"
+                    disabled={deletedLoadingMore}
+                    onClick={() =>
+                      fetchDeletedPage(
+                        deletedQuery,
+                        deletedNextCursor || undefined,
+                        true,
+                      )
+                    }
+                    className="w-full h-9 rounded-[6px] bg-[#141414] hover:bg-[#1a1a1a] border border-[#262626] text-[12.5px] text-[#cccccc] hover:text-white cursor-pointer disabled:opacity-50"
+                  >
+                    {deletedLoadingMore ? "Loading..." : "Load more"}
+                  </button>
+                )}
+              </>
+            )}
+            <div className="flex items-center justify-end gap-2 pt-1 border-t border-[#1f1f1f]">
+              <button
+                type="button"
+                disabled={!canDeleteBlob || isPurgingVersions}
+                onClick={handlePurgeVersions}
+                title="Delete all saved versions and deleted files in this namespace"
+                className="h-8 px-3 rounded-[6px] bg-[#2a1113] hover:bg-[#3a171a] border border-[#5c1d24] hover:border-[#7a2630] text-[12px] font-medium text-[#f87171] hover:text-white cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                {isPurgingVersions ? "Deleting..." : "Delete all versions"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ─── Pane 3: Right Inspector / Details Panel ─────────────── */}
       <StorageDetailsPanel
@@ -3051,6 +3347,27 @@ export function StoragePage() {
                   </div>
                 </div>
 
+                <div className="flex items-start gap-3">
+                  <Switch
+                    checked={newNsVersioning}
+                    onCheckedChange={setNewNsVersioning}
+                    id="new-ns-versioning-switch"
+                    className="mt-0.5"
+                  />
+                  <div>
+                    <label
+                      htmlFor="new-ns-versioning-switch"
+                      className="text-[13px] font-medium text-white block cursor-pointer"
+                    >
+                      Enable Object Versioning
+                    </label>
+                    <span className="text-[12px] text-[#8c8c8c] font-sans leading-relaxed block mt-0.5">
+                      Keep old revisions when objects are overwritten or
+                      deleted. Tags change without making a new version.
+                    </span>
+                  </div>
+                </div>
+
                 {newNsIsPublic && (
                   <div>
                     <label className="block text-[13px] text-[#8c8c8c] font-medium mb-1.5">
@@ -3371,6 +3688,7 @@ export function StoragePage() {
           setNewNsQuotaPreset("unlimited");
           setNewNsCustomBytes("");
           setNewNsIsPublic(false);
+          setNewNsVersioning(false);
           setNewNsCors("");
         }}
         title="Discard Unsaved Namespace?"
@@ -3473,6 +3791,49 @@ export function StoragePage() {
         isPublic={Boolean(currentNsInfo?.is_public)}
         onDownload={handleDownload}
         onShare={handleOpenShare}
+        currentNsInfo={currentNsInfo}
+        namespaceUsage={namespaceUsage}
+        activeTicketCount={
+          previewItem && previewItem.type === "file"
+            ? activeTicketCountsByKey[previewItem.fullKey] || 0
+            : 0
+        }
+        onOpenMove={
+          canUpdateBlob
+            ? (item) => {
+                setIsPreviewOpen(false);
+                setPreviewItem(null);
+                setItemToMove(item);
+                setIsMoveOpen(true);
+              }
+            : undefined
+        }
+        onOpenCopy={
+          canCreateBlob
+            ? (item) => {
+                setIsPreviewOpen(false);
+                setPreviewItem(null);
+                setItemToCopy(item);
+                setIsCopyOpen(true);
+              }
+            : undefined
+        }
+        onDelete={
+          canDeleteBlob
+            ? (item) => {
+                setIsPreviewOpen(false);
+                setPreviewItem(null);
+                setItemToDelete(item);
+              }
+            : undefined
+        }
+        onVerifyBlob={handleVerifyBlob}
+        verifyStatus={
+          previewItem
+            ? verifyMap[`${activeNamespace}/${previewItem.fullKey}`]
+            : undefined
+        }
+        onDataChanged={() => loadData()}
       />
 
       {/* Capability Ticket / Share Link Modal */}

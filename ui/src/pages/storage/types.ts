@@ -23,6 +23,7 @@ export interface StorageItem {
   hash?: string;
   created_at?: number;
   rawBlob?: BlobEntry;
+  isDeleted?: boolean;
 }
 
 export interface ClipboardState {

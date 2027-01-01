@@ -10,6 +10,8 @@ pub struct CreateNamespaceRequest {
     pub name: String,
     pub max_bytes: Option<u64>,
     pub is_public: Option<bool>,
+    pub cors_origins: Option<Vec<String>>,
+    pub versioning: Option<bool>,
 }
 
 #[derive(serde::Deserialize)]
@@ -149,13 +151,25 @@ pub async fn create_namespace_handler(
     check_permission(&auth, "blobs.create").await?;
 
     let engine = get_blob_engine()?;
-    let info = engine
+    let mut info = engine
         .create_namespace(
             &payload.name,
             payload.max_bytes,
             payload.is_public.unwrap_or(false),
         )
         .map_err(map_blob_error)?;
+    if payload.cors_origins.is_some() || payload.versioning.is_some() {
+        info = engine
+            .update_namespace(
+                &payload.name,
+                None,
+                None,
+                None,
+                payload.cors_origins,
+                payload.versioning,
+            )
+            .map_err(map_blob_error)?;
+    }
 
     Ok((
         StatusCode::CREATED,

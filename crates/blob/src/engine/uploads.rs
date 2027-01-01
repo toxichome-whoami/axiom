@@ -32,11 +32,14 @@ impl BlobEngine {
             // Check namespace quota upfront if total_size is known
             if let Some(info) = self.index.get_namespace_info(namespace)? {
                 if let Some(max_quota) = info.max_bytes {
-                    let existing_size = self
-                        .index
-                        .get_metadata(namespace, key)?
-                        .map(|m| m.size)
-                        .unwrap_or(0);
+                    let existing_size = if self.index.namespace_versioning_enabled(namespace)? {
+                        0
+                    } else {
+                        self.index
+                            .get_metadata(namespace, key)?
+                            .map(|m| m.size)
+                            .unwrap_or(0)
+                    };
                     let net_bytes = info.total_bytes.saturating_sub(existing_size);
                     if net_bytes + total > max_quota {
                         return Err(BlobError::QuotaExceeded {
@@ -317,11 +320,17 @@ impl BlobEngine {
         // Check namespace quota
         if let Some(info) = self.index.get_namespace_info(&session.namespace)? {
             if let Some(max_quota) = info.max_bytes {
-                let existing_size = self
+                let existing_size = if self
                     .index
-                    .get_metadata(&session.namespace, &session.key)?
-                    .map(|m| m.size)
-                    .unwrap_or(0);
+                    .namespace_versioning_enabled(&session.namespace)?
+                {
+                    0
+                } else {
+                    self.index
+                        .get_metadata(&session.namespace, &session.key)?
+                        .map(|m| m.size)
+                        .unwrap_or(0)
+                };
                 let net_bytes = info.total_bytes.saturating_sub(existing_size);
                 if net_bytes + size > max_quota {
                     let _ = self.store.remove(&hash).await;

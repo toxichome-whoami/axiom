@@ -42,7 +42,14 @@ pub async fn put_blob_handler(
 
         if let Ok(Some(ns_info)) = engine.get_namespace(&namespace) {
             if let Some(max_quota) = ns_info.max_bytes {
-                let existing_size = engine.head(&namespace, &key).map(|m| m.size).unwrap_or(0);
+                let existing_size = if engine
+                    .is_versioning_enabled(&namespace)
+                    .unwrap_or(false)
+                {
+                    0
+                } else {
+                    engine.head(&namespace, &key).map(|m| m.size).unwrap_or(0)
+                };
                 let net_bytes = ns_info.total_bytes.saturating_sub(existing_size);
                 if net_bytes + content_length > max_quota {
                     return Err(AxiomError::new(
@@ -432,6 +439,104 @@ pub async fn delete_blob_handler(
             "key": key,
             "version_id": query.version_id,
         },
+        "error": serde_json::Value::Null
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct DeletedBlobsQuery {
+    pub q: Option<String>,
+    pub cursor: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// Lists keys in a namespace that have no current object but still have archived versions.
+pub async fn list_deleted_blobs_handler(
+    Path(namespace): Path<String>,
+    Query(query): Query<DeletedBlobsQuery>,
+    Extension(auth): Extension<AuthContext>,
+) -> Result<impl IntoResponse, AxiomError> {
+    PolicyEngine::evaluate_blob(&auth, &namespace, "*", "READ")?;
+    let engine = get_blob_engine()?;
+    let limit = query.limit.unwrap_or(50).clamp(1, 100);
+    let (keys, next_cursor, total) = engine
+        .list_deleted_keys(
+            &namespace,
+            query.q.as_deref(),
+            query.cursor.as_deref(),
+            limit,
+        )
+        .map_err(map_blob_error)?;
+    Ok(Json(json!({
+        "success": true,
+        "data": {
+            "namespace": namespace,
+            "keys": keys,
+            "next_cursor": next_cursor,
+            "total": total
+        },
+        "error": serde_json::Value::Null
+    })))
+}
+
+/// Permanently deletes all archived versions in a namespace, keeping current objects.
+pub async fn purge_deleted_versions_handler(
+    Path(namespace): Path<String>,
+    Extension(auth): Extension<AuthContext>,
+) -> Result<impl IntoResponse, AxiomError> {
+    PolicyEngine::evaluate_blob(&auth, &namespace, "*", "DELETE")?;
+    let engine = get_blob_engine()?;
+    let (purged_versions, freed_bytes) = engine
+        .purge_versions(&namespace)
+        .await
+        .map_err(map_blob_error)?;
+    let actor = if auth.is_session {
+        "admin"
+    } else {
+        &auth.api_key_name
+    };
+    let target = format!("{}/*", namespace);
+    let details = format!("purged_versions={}, freed_bytes={}", purged_versions, freed_bytes);
+    let _ = MetadataStore::record_audit(actor, "blob.purge_versions", &target, Some(&details)).await;
+    Ok(Json(json!({
+        "success": true,
+        "data": {
+            "namespace": namespace,
+            "purged_versions": purged_versions,
+            "freed_bytes": freed_bytes
+        },
+        "error": serde_json::Value::Null
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RestoreVersionRequest {
+    pub version_id: String,
+}
+
+/// Restores an old version as a new current revision.
+pub async fn restore_version_handler(
+    Path((namespace, key)): Path<(String, String)>,
+    Extension(auth): Extension<AuthContext>,
+    Json(payload): Json<RestoreVersionRequest>,
+) -> Result<impl IntoResponse, AxiomError> {
+    PolicyEngine::evaluate_blob(&auth, &namespace, &key, "WRITE")?;
+    let engine = get_blob_engine()?;
+    let meta = engine
+        .restore_version(&namespace, &key, &payload.version_id)
+        .await
+        .map_err(map_blob_error)?;
+    let actor = if auth.is_session {
+        "admin"
+    } else {
+        &auth.api_key_name
+    };
+    let target = format!("{}/{}", namespace, key);
+    let details = format!("restored_version={}", payload.version_id);
+    let _ = MetadataStore::record_audit(actor, "blob.restore", &target, Some(&details)).await;
+    Ok(Json(json!({
+        "success": true,
+        "data": meta,
         "error": serde_json::Value::Null
     })))
 }

@@ -140,7 +140,7 @@ impl BlobIndex {
                     }
                 }
             }
-            Some(old_meta.size)
+            Some(if versioning { 0 } else { old_meta.size })
         } else {
             None
         };
@@ -236,10 +236,12 @@ impl BlobIndex {
                 );
                 let is_dir_marker = key.ends_with("/.axiom_dir") || key == ".axiom_dir";
                 if !is_dir_marker {
+                    // The archived revision keeps its bytes counted; only the current
+                    // object count drops.
                     self.adjust_namespace_counters_in_batch(
                         &mut batch,
                         namespace,
-                        Some(meta.size),
+                        Some(0),
                         None,
                     )?;
                 }
@@ -272,6 +274,56 @@ impl BlobIndex {
         } else {
             Ok((None, false))
         }
+    }
+
+    /// Lists keys in a namespace that have no current head but still have archived versions.
+    /// Supports case-insensitive substring search and cursor pagination.
+    pub fn list_deleted_keys(
+        &self,
+        namespace: &str,
+        search: Option<&str>,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<String>, Option<String>, usize), BlobError> {
+        let mut prefix = namespace.as_bytes().to_vec();
+        prefix.push(0);
+        let mut keys = std::collections::BTreeSet::new();
+        for guard in self.versions_keyspace.prefix(&prefix) {
+            let (raw_key, _) = guard.into_inner()?;
+            if let Some((_, key, _)) = Self::parse_version_key(&raw_key) {
+                if key == ".axiom_dir" || key.ends_with("/.axiom_dir") {
+                    continue;
+                }
+                if self.meta_keyspace.get(Self::meta_key(namespace, &key))?.is_none() {
+                    keys.insert(key);
+                }
+            }
+        }
+        let total = keys.len();
+        let needle = search
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let filtered: Vec<String> = keys
+            .into_iter()
+            .filter(|k| {
+                needle
+                    .as_ref()
+                    .map(|n| k.to_ascii_lowercase().contains(n.as_str()))
+                    .unwrap_or(true)
+            })
+            .collect();
+        let start = cursor
+            .map(|c| filtered.partition_point(|k| k.as_str() <= c))
+            .unwrap_or(0);
+        let limit = limit.clamp(1, 100);
+        let mut page: Vec<String> = filtered.into_iter().skip(start).take(limit + 1).collect();
+        let next_cursor = if page.len() > limit {
+            page.truncate(limit);
+            page.last().cloned()
+        } else {
+            None
+        };
+        Ok((page, next_cursor, total))
     }
 
     /// Retrieves metadata for a specific version of an object.
@@ -429,11 +481,12 @@ impl BlobIndex {
                         batch.insert(&self.ttl_keyspace, Self::ttl_key(exp, namespace, key), b"");
                     }
                     if !is_dir_marker {
+                        // The promoted revision was already counted as archived bytes.
                         self.adjust_namespace_counters_in_batch(
                             &mut batch,
                             namespace,
                             None,
-                            Some(promoted.size),
+                            Some(0),
                         )?;
                     }
                 }
@@ -466,6 +519,14 @@ impl BlobIndex {
                 }
                 del
             };
+            if !meta.is_delete_marker && !meta.hash.is_empty() {
+                self.adjust_namespace_totals_in_batch(
+                    &mut batch,
+                    namespace,
+                    0,
+                    -(meta.size as i64),
+                )?;
+            }
             batch.commit()?;
             return Ok((Some(meta), should_delete));
         }
@@ -474,7 +535,11 @@ impl BlobIndex {
     }
 
     /// Removes every archived version record in a namespace and releases their content refs.
-    pub fn purge_versions_for_namespace(&self, namespace: &str) -> Result<u64, BlobError> {
+    /// Returns the removed record count and content hashes that may now have zero refs.
+    pub fn purge_versions_for_namespace(
+        &self,
+        namespace: &str,
+    ) -> Result<(u64, Vec<String>), BlobError> {
         let mut prefix = namespace.as_bytes().to_vec();
         prefix.push(0);
         let mut records: Vec<(Vec<u8>, BlobMetadata)> = Vec::new();
@@ -502,13 +567,17 @@ impl BlobIndex {
         }
         let count = records.len() as u64;
         if records.is_empty() {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         }
         let mut batch = self.db.batch();
         let now = Self::now_unix();
+        let mut hashes = Vec::new();
+        let mut removed_bytes: i64 = 0;
         for (raw_key, meta) in records {
             batch.remove(&self.versions_keyspace, raw_key);
             if !meta.is_delete_marker && !meta.hash.is_empty() {
+                hashes.push(meta.hash.clone());
+                removed_bytes = removed_bytes.saturating_add(meta.size.min(i64::MAX as u64) as i64);
                 let should_delete = match self.decrement_refcount_in_batch(
                     &mut batch,
                     &meta.hash,
@@ -523,8 +592,16 @@ impl BlobIndex {
                 }
             }
         }
+        if removed_bytes > 0 {
+            self.adjust_namespace_totals_in_batch(
+                &mut batch,
+                namespace,
+                0,
+                -removed_bytes,
+            )?;
+        }
         batch.commit()?;
-        Ok(count)
+        Ok((count, hashes))
     }
 
     /// Replaces the tags on the current object head without creating a new version.
@@ -744,6 +821,15 @@ impl BlobIndex {
                     stats.inline_objects += 1;
                 } else {
                     stats.file_objects += 1;
+                }
+            }
+        }
+
+        for guard in self.versions_keyspace.iter() {
+            let (_, raw_val) = guard.into_inner()?;
+            if let Ok(meta) = serde_json::from_slice::<BlobMetadata>(&raw_val) {
+                if !meta.is_delete_marker && !meta.hash.is_empty() {
+                    stats.total_logical_bytes += meta.size;
                 }
             }
         }

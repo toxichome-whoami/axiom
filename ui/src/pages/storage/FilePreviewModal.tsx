@@ -23,6 +23,8 @@ import {
   FileText,
 } from "lucide-react";
 import { StorageItem } from "./types";
+import { NamespaceInfo, NamespaceUsage } from "../../types";
+import { StorageDetailsPanel } from "./StorageDetailsPanel";
 import { MediaPlayer } from "./MediaPlayer";
 import { formatBytes } from "./format";
 import { getFileIcon, getFileExtension } from "./fileIcon";
@@ -35,6 +37,15 @@ export interface FilePreviewModalProps {
   isPublic?: boolean;
   onDownload: (key: string) => void;
   onShare?: (item: StorageItem) => void;
+  currentNsInfo?: NamespaceInfo | null;
+  namespaceUsage?: NamespaceUsage | null;
+  activeTicketCount?: number;
+  onOpenMove?: (item: StorageItem) => void;
+  onOpenCopy?: (item: StorageItem) => void;
+  onDelete?: (item: StorageItem) => void;
+  onVerifyBlob: (key: string) => Promise<void>;
+  verifyStatus?: "verifying" | "valid" | "invalid";
+  onDataChanged?: () => void | Promise<void>;
 }
 
 export function FilePreviewModal({
@@ -45,6 +56,15 @@ export function FilePreviewModal({
   isPublic = false,
   onDownload,
   onShare,
+  currentNsInfo,
+  namespaceUsage,
+  activeTicketCount,
+  onOpenMove,
+  onOpenCopy,
+  onDelete,
+  onVerifyBlob,
+  verifyStatus,
+  onDataChanged,
 }: FilePreviewModalProps) {
   const [streamUrl, setStreamUrl] = useState<string | null>(null);
   const [isLoadingStream, setIsLoadingStream] = useState(false);
@@ -126,8 +146,8 @@ export function FilePreviewModal({
     ? `${window.location.origin}/api/v1/blobs/public/${encodeURIComponent(namespace)}/${sanitizedKeyPath}`
     : "";
 
-  // Right-hand Inspector Panel Content (matching RowInspectorSlideOver in Table)
-  const detailsPanelContent = (
+  // Right-hand Inspector Panel Content (legacy inline layout kept unused)
+  const legacyDetailsPanelContent = (
     <div className="flex flex-col h-full font-sans select-none bg-[#0e0e0e]">
       {/* Panel Top Header Bar matching SlideOver & RowInspector */}
       <div className="flex items-center justify-between px-4 sm:px-5 py-3.5 bg-[#0e0e0e] border-b border-[#222222] shrink-0 font-sans">
@@ -322,6 +342,36 @@ export function FilePreviewModal({
         )}
       </div>
     </div>
+  );
+
+  const detailsPanelContent = (
+    <StorageDetailsPanel
+      embedded
+      isOpen={showDetails}
+      onClose={() => setShowDetails(false)}
+      selectedItem={item}
+      activeNamespace={namespace}
+      currentNsInfo={currentNsInfo ?? null}
+      namespaceUsage={namespaceUsage}
+      onDownload={onDownload}
+      onShare={
+        onShare
+          ? (it) => {
+              onClose();
+              onShare(it);
+            }
+          : undefined
+      }
+      activeTicketCount={activeTicketCount}
+      onOpenMove={onOpenMove}
+      onOpenCopy={onOpenCopy}
+      onDelete={onDelete}
+      onVerifyBlob={onVerifyBlob}
+      verifyStatus={verifyStatus}
+      onCopyText={handleCopyText}
+      copiedKey={copiedKey}
+      onDataChanged={onDataChanged}
+    />
   );
 
   return (

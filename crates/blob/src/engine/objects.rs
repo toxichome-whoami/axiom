@@ -88,11 +88,14 @@ impl BlobEngine {
         // Enforce namespace storage quota ceiling
         if let Some(info) = self.index.get_namespace_info(namespace)? {
             if let Some(max_quota) = info.max_bytes {
-                let existing_size = self
-                    .index
-                    .get_metadata(namespace, key)?
-                    .map(|m| m.size)
-                    .unwrap_or(0);
+                let existing_size = if self.index.namespace_versioning_enabled(namespace)? {
+                    0
+                } else {
+                    self.index
+                        .get_metadata(namespace, key)?
+                        .map(|m| m.size)
+                        .unwrap_or(0)
+                };
                 let net_bytes = info.total_bytes.saturating_sub(existing_size);
                 if net_bytes + size > max_quota {
                     return Err(BlobError::QuotaExceeded {
@@ -225,11 +228,14 @@ impl BlobEngine {
         // Enforce namespace storage quota ceiling if configured
         if let Some(info) = self.index.get_namespace_info(namespace)? {
             if let Some(max_quota) = info.max_bytes {
-                let existing_size = self
-                    .index
-                    .get_metadata(namespace, key)?
-                    .map(|m| m.size)
-                    .unwrap_or(0);
+                let existing_size = if self.index.namespace_versioning_enabled(namespace)? {
+                    0
+                } else {
+                    self.index
+                        .get_metadata(namespace, key)?
+                        .map(|m| m.size)
+                        .unwrap_or(0)
+                };
                 let net_bytes = info.total_bytes.saturating_sub(existing_size);
                 if net_bytes + size > max_quota {
                     return Err(BlobError::QuotaExceeded {
@@ -456,6 +462,63 @@ impl BlobEngine {
             });
         }
         Ok(meta)
+    }
+
+    /// Lists keys in a namespace that have no current head but still have archived versions.
+    pub fn list_deleted_keys(
+        &self,
+        namespace: &str,
+        search: Option<&str>,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<String>, Option<String>, usize), BlobError> {
+        validate_namespace(namespace)?;
+        self.index
+            .list_deleted_keys(namespace, search, cursor, limit)
+    }
+
+    /// Restores an old version as a new current revision. History is kept.
+    pub async fn restore_version(
+        &self,
+        namespace: &str,
+        key: &str,
+        version_id: &str,
+    ) -> Result<BlobMetadata, BlobError> {
+        validate_namespace(namespace)?;
+        validate_key(key)?;
+        let meta = self
+            .index
+            .get_version_metadata(namespace, key, version_id)?
+            .ok_or_else(|| BlobError::NotFound {
+                namespace: namespace.to_string(),
+                key: format!("{} (version {})", key, version_id),
+            })?;
+        if meta.is_delete_marker {
+            return Err(BlobError::PreconditionFailed(
+                "Cannot restore a delete marker".to_string(),
+            ));
+        }
+        let data = self.get_data_for_meta(&meta).await?;
+        let bytes = match data {
+            BlobData::Inline(buf) => buf.to_vec(),
+            BlobData::File(_, _) => self.store.read_bytes(&meta.hash).await?,
+        };
+        let restored = self
+            .put_with_options(
+                namespace,
+                key,
+                Some(&meta.content_type),
+                &bytes,
+                None,
+                Some(meta.metadata.clone()),
+            )
+            .await?;
+        if !meta.tags.is_empty() {
+            if let Some(updated) = self.index.set_tags(namespace, key, meta.tags)? {
+                return Ok(updated);
+            }
+        }
+        Ok(restored)
     }
 
     /// Lists all versions of an object, newest first.

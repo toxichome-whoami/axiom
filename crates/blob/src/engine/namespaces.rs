@@ -68,10 +68,39 @@ impl BlobEngine {
         )
     }
 
+    /// Permanently deletes all archived versions and delete markers in a namespace.
+    /// Current objects are kept. Returns `(purged_versions, freed_bytes)`.
+    pub async fn purge_versions(&self, namespace: &str) -> Result<(u64, u64), BlobError> {
+        validate_namespace(namespace)?;
+        let before = self
+            .index
+            .get_namespace_info(namespace)?
+            .ok_or_else(|| BlobError::NamespaceNotFound(namespace.to_string()))?
+            .total_bytes;
+        let (purged, hashes) = self.index.purge_versions_for_namespace(namespace)?;
+        let mut hashes = hashes;
+        hashes.sort();
+        hashes.dedup();
+        for hash in hashes {
+            let _lock = self.store.lock_hash(&hash).await;
+            if self.index.is_zero_refcount(&hash)? {
+                let _ = self.store.remove(&hash).await;
+                let _ = self.index.finalize_gc_hash(&hash);
+            }
+        }
+        let after = self
+            .index
+            .get_namespace_info(namespace)?
+            .map(|i| i.total_bytes)
+            .unwrap_or(0);
+        Ok((purged, before.saturating_sub(after)))
+    }
+
     /// Deletes a namespace and purges all objects inside it.
     pub async fn delete_namespace(&self, namespace: &str) -> Result<u64, BlobError> {
         validate_namespace(namespace)?;
         let mut deleted_count = 0u64;
+        let mut hashes = Vec::new();
         loop {
             let (items, _) = self.index.list(namespace, None, None, 1000)?;
             if items.is_empty() {
@@ -79,6 +108,9 @@ impl BlobEngine {
             }
             let mut deleted_any = false;
             for entry in items {
+                if !entry.metadata.hash.is_empty() {
+                    hashes.push(entry.metadata.hash.clone());
+                }
                 if self.delete(namespace, &entry.key).await? {
                     deleted_count += 1;
                     deleted_any = true;
@@ -89,8 +121,20 @@ impl BlobEngine {
             }
         }
         // Purge archived versions (delete markers and old revisions) for the namespace.
-        let _ = self.index.purge_versions_for_namespace(namespace)?;
+        let (_purged, version_hashes) = self.index.purge_versions_for_namespace(namespace)?;
+        hashes.extend(version_hashes);
         self.index.remove_namespace_record(namespace)?;
+
+        // Remove physical files now if no other namespace/version still references them.
+        hashes.sort();
+        hashes.dedup();
+        for hash in hashes {
+            let _lock = self.store.lock_hash(&hash).await;
+            if self.index.is_zero_refcount(&hash)? {
+                let _ = self.store.remove(&hash).await;
+                let _ = self.index.finalize_gc_hash(&hash);
+            }
+        }
         Ok(deleted_count)
     }
 }

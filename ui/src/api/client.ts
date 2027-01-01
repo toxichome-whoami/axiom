@@ -641,6 +641,7 @@ export const api = {
     max_bytes?: number | null,
     is_public?: boolean,
     cors_origins?: string[],
+    versioning?: boolean,
   ) =>
     request<NamespaceInfo>("/admin/v1/blobs/namespaces", {
       method: "POST",
@@ -649,6 +650,7 @@ export const api = {
         max_bytes: max_bytes ?? null,
         is_public: is_public ?? false,
         cors_origins: cors_origins ?? [],
+        versioning: versioning ?? false,
       }),
     }),
   updateBlobNamespace: (
@@ -678,6 +680,42 @@ export const api = {
         .split("/")
         .map(encodeURIComponent)
         .join("/")}`,
+    ),
+  listDeletedBlobs: (
+    namespace: string,
+    q?: string,
+    cursor?: string,
+    limit?: number,
+  ) => {
+    const params = new URLSearchParams();
+    if (q) params.set("q", q);
+    if (cursor) params.set("cursor", cursor);
+    if (limit) params.set("limit", String(limit));
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    return request<{
+      namespace: string;
+      keys: string[];
+      next_cursor: string | null;
+      total: number;
+    }>(
+      `/api/v1/blobs/objects/${encodeURIComponent(namespace)}/deleted${qs}`,
+    );
+  },
+  purgeBlobVersions: (namespace: string) =>
+    request<{
+      namespace: string;
+      purged_versions: number;
+      freed_bytes: number;
+    }>(`/api/v1/blobs/objects/${encodeURIComponent(namespace)}/deleted`, {
+      method: "DELETE",
+    }),
+  restoreBlobVersion: (namespace: string, key: string, versionId: string) =>
+    request<import("../types").BlobMetadata>(
+      `/api/v1/blobs/objects/${encodeURIComponent(namespace)}/versions/${key
+        .split("/")
+        .map(encodeURIComponent)
+        .join("/")}`,
+      { method: "POST", body: JSON.stringify({ version_id: versionId }) },
     ),
   deleteBlobVersion: (namespace: string, key: string, versionId: string) =>
     request<{ deleted: boolean; version_id?: string }>(

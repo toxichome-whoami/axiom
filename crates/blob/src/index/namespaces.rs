@@ -64,6 +64,45 @@ impl BlobIndex {
         Ok(())
     }
 
+    /// Adjusts object and byte counters independently inside an active `OwnedWriteBatch`.
+    pub(super) fn adjust_namespace_totals_in_batch(
+        &self,
+        batch: &mut OwnedWriteBatch,
+        namespace: &str,
+        object_delta: i64,
+        byte_delta: i64,
+    ) -> Result<(), BlobError> {
+        let mut record = if let Some(slice) = self.namespaces_keyspace.get(namespace.as_bytes())? {
+            serde_json::from_slice::<NamespaceRecord>(&slice)
+                .map_err(|e| BlobError::Engine(format!("Corrupt namespace record: {}", e)))?
+        } else {
+            NamespaceRecord {
+                name: namespace.to_string(),
+                created_at: Self::now_unix(),
+                max_bytes: None,
+                is_public: false,
+                cors_origins: Vec::new(),
+                total_objects: 0,
+                total_bytes: 0,
+                versioning: false,
+            }
+        };
+        record.total_objects = if object_delta >= 0 {
+            record.total_objects.saturating_add(object_delta as u64)
+        } else {
+            record.total_objects.saturating_sub(object_delta.unsigned_abs())
+        };
+        record.total_bytes = if byte_delta >= 0 {
+            record.total_bytes.saturating_add(byte_delta as u64)
+        } else {
+            record.total_bytes.saturating_sub(byte_delta.unsigned_abs())
+        };
+        let bytes = serde_json::to_vec(&record)
+            .map_err(|e| BlobError::Engine(format!("Failed to serialize namespace: {}", e)))?;
+        batch.insert(&self.namespaces_keyspace, namespace.as_bytes(), bytes);
+        Ok(())
+    }
+
     pub(super) fn adjust_namespace_counters_in_batch(
         &self,
         batch: &mut OwnedWriteBatch,

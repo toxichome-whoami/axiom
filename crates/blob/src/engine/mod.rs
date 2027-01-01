@@ -39,6 +39,12 @@ pub struct BlobEngine {
 }
 
 impl BlobEngine {
+    /// Returns true when the namespace keeps archived object versions.
+    pub fn is_versioning_enabled(&self, namespace: &str) -> Result<bool, BlobError> {
+        validate_namespace(namespace)?;
+        self.index.namespace_versioning_enabled(namespace)
+    }
+
     /// Initializes a new BlobEngine instance rooted in `base_dir`.
     /// CONTRACT:
     ///  - Precondition: `base_dir` must be writable.

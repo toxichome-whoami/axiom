@@ -34,11 +34,14 @@ impl BlobEngine {
         // Enforce destination quota ceiling
         if let Some(info) = self.index.get_namespace_info(dest_ns)? {
             if let Some(max_quota) = info.max_bytes {
-                let existing_size = self
-                    .index
-                    .get_metadata(dest_ns, dest_key)?
-                    .map(|m| m.size)
-                    .unwrap_or(0);
+                let existing_size = if self.index.namespace_versioning_enabled(dest_ns)? {
+                    0
+                } else {
+                    self.index
+                        .get_metadata(dest_ns, dest_key)?
+                        .map(|m| m.size)
+                        .unwrap_or(0)
+                };
                 let net_bytes = info.total_bytes.saturating_sub(existing_size);
                 if net_bytes + src_meta.size > max_quota {
                     return Err(BlobError::QuotaExceeded {
