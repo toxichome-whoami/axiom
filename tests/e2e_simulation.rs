@@ -12,7 +12,7 @@
 use base64::prelude::*;
 use serde_json::{json, Value};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -71,7 +71,38 @@ fn locate_axiom_binary() -> PathBuf {
     debug_bin
 }
 
-/// Allocates an ephemeral available TCP port on localhost.
+/// Ensures the backend dynamic library exists next to the launcher binary.
+fn ensure_backend_library(axiom_bin: &Path) {
+    let lib_name = if cfg!(target_os = "windows") {
+        "axiom_backend.dll"
+    } else if cfg!(target_os = "macos") {
+        "libaxiom_backend.dylib"
+    } else {
+        "libaxiom_backend.so"
+    };
+    let lib_path = axiom_bin
+        .parent()
+        .map(|dir| dir.join(lib_name))
+        .unwrap_or_else(|| PathBuf::from(lib_name));
+    if lib_path.exists() {
+        return;
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.parent().unwrap_or(&manifest_dir);
+    let status = Command::new("cargo")
+        .args(["build", "-p", "axiom-backend"])
+        .current_dir(root)
+        .status()
+        .expect("Failed to build axiom-backend library for E2E testing");
+    assert!(status.success(), "cargo build -p axiom-backend failed");
+    assert!(
+        lib_path.exists(),
+        "axiom backend library not found after cargo build at {}",
+        lib_path.display()
+    );
+}
+
 fn allocate_free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind ephemeral TCP port");
     let port = listener
@@ -113,6 +144,7 @@ async fn test_full_native_e2e_simulation() {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let axiom_bin = locate_axiom_binary();
+    ensure_backend_library(&axiom_bin);
     let sandbox = tempfile::tempdir().expect("Failed to allocate sandbox tempdir");
     let sandbox_path = sandbox.path();
 

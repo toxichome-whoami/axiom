@@ -82,6 +82,21 @@ pub(crate) async fn dispatch(
             commands::config::handle_config_command(command, format).await?;
             Ok(true)
         }
+
+        Some(Commands::Completions { shell }) => {
+            use clap::CommandFactory;
+            use clap_complete::{generate, Shell};
+            let mut cmd = Cli::command();
+            let target_shell = match shell.to_lowercase().as_str() {
+                "bash" => Shell::Bash,
+                "zsh" => Shell::Zsh,
+                "fish" => Shell::Fish,
+                "powershell" | "pwsh" => Shell::PowerShell,
+                other => return Err(format!("unsupported shell: {other}").into()),
+            };
+            generate(target_shell, &mut cmd, "axiom", &mut std::io::stdout());
+            Ok(true)
+        }
     };
 
     dispatch_result

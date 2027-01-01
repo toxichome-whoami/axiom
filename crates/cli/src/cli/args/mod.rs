@@ -179,6 +179,12 @@ pub enum Commands {
         #[command(subcommand)]
         command: ConfigCommands,
     },
+
+    /// Generate shell completion scripts
+    Completions {
+        /// Target shell: bash, zsh, fish, or powershell
+        shell: String,
+    },
 }
 
 #[cfg(test)]
