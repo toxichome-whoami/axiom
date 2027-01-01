@@ -201,7 +201,7 @@ pub fn create_app() -> Router {
             .allow_credentials(true);
     }
     // Core Routes
-    let core_routes = crate::core::health::get_router();
+    let core_routes = crate::health::handlers::get_router();
 
     let query_timeout_secs = if config.server.request_timeout > 0 {
         config.server.request_timeout as u64

@@ -6,7 +6,27 @@
  * Last structural change: Phase 1 initial implementation of Admin router.
  */
 
-use crate::handlers::*;
+use crate::{
+    api_keys::{create_key, delete_key, list_keys, rotate_key, update_key},
+    auth::{get_me_handler, login_handler, logout_handler, setup_account, setup_begin, setup_complete},
+    cluster::{
+        connect_cluster_peer, get_cluster_status, list_cluster_peers, ping_cluster_peer,
+        remove_cluster_peer, update_cluster_moniker, update_cluster_peer,
+    },
+    databases::{
+        add_database, delete_database, list_databases, setup_database, test_database,
+        test_database_url, update_database,
+    },
+    roles::{create_role, delete_role, list_roles, update_role},
+    system::{
+        flush_cache, get_admin_health, get_audit_log, get_cache_stats, get_metrics, get_settings,
+        get_status, reload_metadata, update_settings,
+    },
+    users::{
+        create_user_handler, delete_user_handler, get_user_handler, list_users_handler,
+        update_user_handler,
+    },
+};
 use axum::{
     routing::{delete, get, patch, post},
     Router,

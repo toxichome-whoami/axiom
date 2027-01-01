@@ -49,14 +49,16 @@ pub(super) static DUMMY_HASH: Lazy<String> = Lazy::new(|| {
 
 pub struct MetadataStore;
 
+mod api_keys;
 mod audit_secrets;
 mod bans;
 mod cluster;
 mod databases;
 mod init;
-mod keys_roles;
+mod roles;
+mod sessions;
 mod tickets;
-mod users_sessions;
+mod users;
 
 #[cfg(test)]
 mod tests {

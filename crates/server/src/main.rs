@@ -7,7 +7,7 @@
  * Last structural change: Unified single-binary out-of-the-box architecture (Phase 8 -> v4.0).
  */
 
-pub mod server_runner;
+pub mod runner;
 
 #[cfg(not(all(windows, target_env = "gnu")))]
 #[global_allocator]
@@ -69,7 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     rt.block_on(async {
         match axiom_cli::run().await {
             Ok(false) => {
-                server_runner::run_server().await?;
+                runner::run_server().await?;
             }
             Ok(true) => {}
             Err(e) => {

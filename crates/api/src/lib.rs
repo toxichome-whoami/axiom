@@ -3,10 +3,10 @@
  * Owned by: api
  * Key deps: axum, tower, domain crates (admin, blob, cluster, db, mcp, metrics, security, ui)
  * Invariants: Middleware runs in strict pipeline order; zero direct DB calls on hot path.
- * Last structural change: Domain crates extracted; API reduced to router assembly.
+ * Last structural change: Moved health routes into health/ folder.
  */
 
-pub mod core;
+pub mod health;
 pub mod middleware;
 pub mod server;
 

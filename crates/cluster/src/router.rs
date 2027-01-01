@@ -10,7 +10,10 @@ use axum::{
     Router,
 };
 
-use crate::handlers::*;
+use crate::events::handlers::handle_event;
+use crate::events::sync::handle_sync;
+use crate::handshake::handle_handshake;
+use crate::peers::handlers::handle_ping;
 
 /// Builds the Axum router for all internal cluster coordination endpoints.
 pub fn cluster_router() -> Router {

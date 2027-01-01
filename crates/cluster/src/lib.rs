@@ -3,15 +3,17 @@
  * Owned by: crates/cluster
  * Key deps: axum, reqwest, axiom-metadata, axiom-security
  * Invariants: Operates over embedded SQLite; enforces cryptographic mutual handshakes and packet signing.
- * Last structural change: Extracted cluster domain into dedicated crate.
+ * Last structural change: Split signing, peers, and events into feature folders.
  */
 
-pub mod broadcaster;
+pub mod events;
+pub mod handshake;
 pub mod handlers;
+pub mod peers;
 pub mod router;
 pub mod signing;
 
-pub use broadcaster::ClusterBroadcaster;
+pub use events::broadcaster::ClusterBroadcaster;
 pub use router::cluster_router;
 
 use std::sync::Arc;
