@@ -697,9 +697,7 @@ export const api = {
       keys: string[];
       next_cursor: string | null;
       total: number;
-    }>(
-      `/api/v1/blobs/objects/${encodeURIComponent(namespace)}/deleted${qs}`,
-    );
+    }>(`/api/v1/blobs/objects/${encodeURIComponent(namespace)}/deleted${qs}`);
   },
   purgeBlobVersions: (namespace: string) =>
     request<{

@@ -42,10 +42,7 @@ pub async fn put_blob_handler(
 
         if let Ok(Some(ns_info)) = engine.get_namespace(&namespace) {
             if let Some(max_quota) = ns_info.max_bytes {
-                let existing_size = if engine
-                    .is_versioning_enabled(&namespace)
-                    .unwrap_or(false)
-                {
+                let existing_size = if engine.is_versioning_enabled(&namespace).unwrap_or(false) {
                     0
                 } else {
                     engine.head(&namespace, &key).map(|m| m.size).unwrap_or(0)
@@ -496,8 +493,12 @@ pub async fn purge_deleted_versions_handler(
         &auth.api_key_name
     };
     let target = format!("{}/*", namespace);
-    let details = format!("purged_versions={}, freed_bytes={}", purged_versions, freed_bytes);
-    let _ = MetadataStore::record_audit(actor, "blob.purge_versions", &target, Some(&details)).await;
+    let details = format!(
+        "purged_versions={}, freed_bytes={}",
+        purged_versions, freed_bytes
+    );
+    let _ =
+        MetadataStore::record_audit(actor, "blob.purge_versions", &target, Some(&details)).await;
     Ok(Json(json!({
         "success": true,
         "data": {

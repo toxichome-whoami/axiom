@@ -101,7 +101,9 @@ export function StorageDetailsPanel({
   const selectedFileKey =
     selectedItem && selectedItem.type === "file" ? selectedItem.fullKey : null;
   const selectedFileHash =
-    selectedItem && selectedItem.type === "file" ? selectedItem.hash : undefined;
+    selectedItem && selectedItem.type === "file"
+      ? selectedItem.hash
+      : undefined;
   const versioningEnabled = Boolean(currentNsInfo?.versioning);
 
   useEffect(() => {
@@ -384,18 +386,17 @@ export function StorageDetailsPanel({
                 {selectedItem.type === "file" &&
                   !selectedItem.isDeleted &&
                   onPreview && (
-                  <button
-                    type="button"
-                    onClick={() => onPreview(selectedItem)}
-                    className="inline-flex items-center justify-center gap-1.5 h-8 px-2.5 rounded-[6px] text-[13px] font-sans font-medium text-white bg-[#1a1a1a] hover:bg-[#222222] border border-[#282828] hover:border-[#383838] transition-colors cursor-pointer min-w-0"
-                  >
-                    <Eye className="w-3.5 h-3.5 text-[#a3a3a3] shrink-0" />
-                    <span className="truncate">Preview</span>
-                  </button>
-                )}
+                    <button
+                      type="button"
+                      onClick={() => onPreview(selectedItem)}
+                      className="inline-flex items-center justify-center gap-1.5 h-8 px-2.5 rounded-[6px] text-[13px] font-sans font-medium text-white bg-[#1a1a1a] hover:bg-[#222222] border border-[#282828] hover:border-[#383838] transition-colors cursor-pointer min-w-0"
+                    >
+                      <Eye className="w-3.5 h-3.5 text-[#a3a3a3] shrink-0" />
+                      <span className="truncate">Preview</span>
+                    </button>
+                  )}
 
-                {selectedItem.type === "file" &&
-                  !selectedItem.isDeleted && (
+                {selectedItem.type === "file" && !selectedItem.isDeleted && (
                   <button
                     type="button"
                     onClick={() => onDownload(selectedItem.fullKey)}
@@ -409,15 +410,15 @@ export function StorageDetailsPanel({
                 {selectedItem.type === "file" &&
                   !selectedItem.isDeleted &&
                   onShare && (
-                  <button
-                    type="button"
-                    onClick={() => onShare(selectedItem)}
-                    className="inline-flex items-center justify-center gap-1.5 h-8 px-2.5 rounded-[6px] text-[13px] font-sans font-medium text-[#cccccc] hover:text-white bg-[#141414] hover:bg-[#1c1c1c] border border-[#242424] hover:border-[#383838] transition-colors cursor-pointer min-w-0"
-                  >
-                    <Share2 className="w-3.5 h-3.5 text-[#8c8c8c] shrink-0" />
-                    <span className="truncate">Share</span>
-                  </button>
-                )}
+                    <button
+                      type="button"
+                      onClick={() => onShare(selectedItem)}
+                      className="inline-flex items-center justify-center gap-1.5 h-8 px-2.5 rounded-[6px] text-[13px] font-sans font-medium text-[#cccccc] hover:text-white bg-[#141414] hover:bg-[#1c1c1c] border border-[#242424] hover:border-[#383838] transition-colors cursor-pointer min-w-0"
+                    >
+                      <Share2 className="w-3.5 h-3.5 text-[#8c8c8c] shrink-0" />
+                      <span className="truncate">Share</span>
+                    </button>
+                  )}
 
                 {onOpenMove && !selectedItem.isDeleted && (
                   <button
@@ -661,7 +662,9 @@ export function StorageDetailsPanel({
                             <input
                               type="text"
                               value={editTagKeyValue}
-                              onChange={(e) => setEditTagKeyValue(e.target.value)}
+                              onChange={(e) =>
+                                setEditTagKeyValue(e.target.value)
+                              }
                               placeholder="key"
                               disabled={tagsSaving}
                               className="w-[34%] h-7 px-2 rounded-[5px] bg-[#141414] border border-[#262626] focus:border-[#444444] text-[12px] text-white outline-none"
@@ -753,7 +756,11 @@ export function StorageDetailsPanel({
                       type="button"
                       disabled={!tagKey.trim() || tagsSaving}
                       onClick={handleAddTag}
-                      title={tags[tagKey.trim()] !== undefined ? "Update tag" : "Add tag"}
+                      title={
+                        tags[tagKey.trim()] !== undefined
+                          ? "Update tag"
+                          : "Add tag"
+                      }
                       className="h-8 w-8 rounded-[6px] bg-[#1a1a1a] hover:bg-[#242424] border border-[#2a2a2a] text-[#cccccc] hover:text-white flex items-center justify-center cursor-pointer shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       <Plus className="w-3.5 h-3.5" />

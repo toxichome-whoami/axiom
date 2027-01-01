@@ -238,12 +238,7 @@ impl BlobIndex {
                 if !is_dir_marker {
                     // The archived revision keeps its bytes counted; only the current
                     // object count drops.
-                    self.adjust_namespace_counters_in_batch(
-                        &mut batch,
-                        namespace,
-                        Some(0),
-                        None,
-                    )?;
+                    self.adjust_namespace_counters_in_batch(&mut batch, namespace, Some(0), None)?;
                 }
                 batch.commit()?;
                 return Ok((Some(meta), false));
@@ -294,7 +289,11 @@ impl BlobIndex {
                 if key == ".axiom_dir" || key.ends_with("/.axiom_dir") {
                     continue;
                 }
-                if self.meta_keyspace.get(Self::meta_key(namespace, &key))?.is_none() {
+                if self
+                    .meta_keyspace
+                    .get(Self::meta_key(namespace, &key))?
+                    .is_none()
+                {
                     keys.insert(key);
                 }
             }
@@ -593,12 +592,7 @@ impl BlobIndex {
             }
         }
         if removed_bytes > 0 {
-            self.adjust_namespace_totals_in_batch(
-                &mut batch,
-                namespace,
-                0,
-                -removed_bytes,
-            )?;
+            self.adjust_namespace_totals_in_batch(&mut batch, namespace, 0, -removed_bytes)?;
         }
         batch.commit()?;
         Ok((count, hashes))

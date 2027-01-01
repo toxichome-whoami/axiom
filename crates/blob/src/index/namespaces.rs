@@ -90,7 +90,9 @@ impl BlobIndex {
         record.total_objects = if object_delta >= 0 {
             record.total_objects.saturating_add(object_delta as u64)
         } else {
-            record.total_objects.saturating_sub(object_delta.unsigned_abs())
+            record
+                .total_objects
+                .saturating_sub(object_delta.unsigned_abs())
         };
         record.total_bytes = if byte_delta >= 0 {
             record.total_bytes.saturating_add(byte_delta as u64)
