@@ -502,6 +502,7 @@ export function StoragePage() {
   const [editNsQuotaPreset, setEditNsQuotaPreset] = useState("unlimited");
   const [editNsCustomBytes, setEditNsCustomBytes] = useState("");
   const [editNsIsPublic, setEditNsIsPublic] = useState(false);
+  const [editNsVersioning, setEditNsVersioning] = useState(false);
   const [editNsCors, setEditNsCors] = useState("");
   const [isSavingNs, setIsSavingNs] = useState(false);
   const [nsToDelete, setNsToDelete] = useState<NamespaceInfo | null>(null);
@@ -513,6 +514,7 @@ export function StoragePage() {
   const initialManageNsRef = useRef<{
     name: string;
     isPublic: boolean;
+    versioning: boolean;
     cors: string;
     quotaPreset: string;
     customBytes: string;
@@ -534,6 +536,7 @@ export function StoragePage() {
     return (
       editNsName.trim() !== init.name ||
       editNsIsPublic !== init.isPublic ||
+      editNsVersioning !== init.versioning ||
       editNsCors.trim() !== init.cors ||
       editNsQuotaPreset !== init.quotaPreset ||
       (editNsQuotaPreset === "custom" &&
@@ -542,6 +545,7 @@ export function StoragePage() {
   }, [
     editNsName,
     editNsIsPublic,
+    editNsVersioning,
     editNsCors,
     editNsQuotaPreset,
     editNsCustomBytes,
@@ -2159,6 +2163,7 @@ export function StoragePage() {
         new_name: name,
         max_bytes: maxBytes,
         is_public: editNsIsPublic,
+        versioning: editNsVersioning,
         cors_origins: corsList,
       });
       setIsManageNsOpen(false);
@@ -2259,8 +2264,10 @@ export function StoragePage() {
           if (ns) {
             setEditNsName(ns.name);
             const isPublic = Boolean(ns.is_public);
+            const versioning = Boolean(ns.versioning);
             const cors = (ns.cors_origins || []).join(", ");
             setEditNsIsPublic(isPublic);
+            setEditNsVersioning(versioning);
             setEditNsCors(cors);
             let quotaPreset = "unlimited";
             let customBytes = "";
@@ -2280,6 +2287,7 @@ export function StoragePage() {
             initialManageNsRef.current = {
               name: ns.name,
               isPublic,
+              versioning,
               cors,
               quotaPreset,
               customBytes,
@@ -2700,6 +2708,7 @@ export function StoragePage() {
         }
         onCopyText={handleCopyText}
         copiedKey={copiedKey}
+        onDataChanged={() => loadData()}
       />
 
       {/* ─── Dialogs & Modals ─────────────── */}
@@ -3217,6 +3226,27 @@ export function StoragePage() {
                           /api/v1/blobs/public/:namespace/*key
                         </code>
                         ) with HTTP 304 browser caching for websites.
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-start gap-3">
+                    <Switch
+                      checked={editNsVersioning}
+                      onCheckedChange={setEditNsVersioning}
+                      id="edit-ns-versioning-switch"
+                      className="mt-0.5"
+                    />
+                    <div>
+                      <label
+                        htmlFor="edit-ns-versioning-switch"
+                        className="text-[13px] font-medium text-white block cursor-pointer"
+                      >
+                        Enable Object Versioning
+                      </label>
+                      <span className="text-[12px] text-[#8c8c8c] font-sans leading-relaxed block mt-0.5">
+                        Keep old revisions when objects are overwritten or
+                        deleted. Tags change without making a new version.
                       </span>
                     </div>
                   </div>

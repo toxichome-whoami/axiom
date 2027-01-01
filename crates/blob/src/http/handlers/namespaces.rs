@@ -18,6 +18,7 @@ pub struct UpdateNamespaceRequest {
     pub max_bytes: Option<Option<u64>>,
     pub is_public: Option<bool>,
     pub cors_origins: Option<Vec<String>>,
+    pub versioning: Option<bool>,
 }
 
 /// Lists storage namespaces with usage metrics. Admin sees all namespaces; API keys see authorized namespaces.
@@ -182,6 +183,7 @@ pub async fn update_namespace_handler(
             payload.max_bytes,
             payload.is_public,
             payload.cors_origins,
+            payload.versioning,
         )
         .map_err(map_blob_error)?;
 

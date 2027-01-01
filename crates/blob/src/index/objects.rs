@@ -58,6 +58,11 @@ impl BlobIndex {
         condition: &PutCondition,
     ) -> Result<(ContentRef, Option<String>), BlobError> {
         let mk = Self::meta_key(namespace, key);
+        let versioning = self.namespace_versioning_enabled(namespace)?;
+        let mut new_meta = metadata.clone();
+        if new_meta.version_id.is_none() {
+            new_meta.version_id = Some(crate::models::generate_version_id());
+        }
         let existing_meta = if let Some(old_slice) = self.meta_keyspace.get(&mk)? {
             serde_json::from_slice::<BlobMetadata>(&old_slice).ok()
         } else {
@@ -104,7 +109,19 @@ impl BlobIndex {
             if let Some(old_exp) = old_meta.expires_at {
                 batch.remove(&self.ttl_keyspace, Self::ttl_key(old_exp, namespace, key));
             }
-            if old_meta.hash != metadata.hash {
+            if versioning {
+                // Keep the previous revision in the versions keyspace.
+                // Its content reference stays counted, so do not decrement it.
+                let mut archived = old_meta.clone();
+                if archived.version_id.is_none() {
+                    archived.version_id = Some(crate::models::generate_version_id());
+                }
+                let vid = archived.version_id.clone().unwrap_or_default();
+                let vk = Self::version_key(namespace, key, &vid);
+                let vjson = serde_json::to_vec(&archived)
+                    .map_err(|e| BlobError::Engine(format!("Failed to serialize version: {}", e)))?;
+                batch.insert(&self.versions_keyspace, &vk, vjson);
+            } else if old_meta.hash != new_meta.hash {
                 let should_delete = match self.decrement_refcount_in_batch(
                     &mut batch,
                     &old_meta.hash,
@@ -130,16 +147,16 @@ impl BlobIndex {
         // Increment content refcount in the same batch (handling same-hash self-update cleanly)
         let content_ref = self.increment_refcount_in_batch(
             &mut batch,
-            &metadata.hash,
-            metadata.size,
-            metadata.created_at,
+            &new_meta.hash,
+            new_meta.size,
+            new_meta.created_at,
         )?;
 
         // Write new metadata record & TTL index entry
-        let meta_json = serde_json::to_vec(metadata)
+        let meta_json = serde_json::to_vec(&new_meta)
             .map_err(|e| BlobError::Engine(format!("Failed to serialize metadata: {}", e)))?;
         batch.insert(&self.meta_keyspace, &mk, meta_json);
-        if let Some(exp) = metadata.expires_at {
+        if let Some(exp) = new_meta.expires_at {
             batch.insert(&self.ttl_keyspace, Self::ttl_key(exp, namespace, key), b"");
         }
 
@@ -150,7 +167,7 @@ impl BlobIndex {
                 &mut batch,
                 namespace,
                 old_size_opt,
-                Some(metadata.size),
+                Some(new_meta.size),
             )?;
         } else {
             self.ensure_namespace_in_batch(&mut batch, namespace)?;
@@ -168,6 +185,7 @@ impl BlobIndex {
         key: &str,
     ) -> Result<(Option<BlobMetadata>, bool), BlobError> {
         let mk = Self::meta_key(namespace, key);
+        let versioning = self.namespace_versioning_enabled(namespace)?;
         if let Some(slice) = self.meta_keyspace.get(&mk)? {
             let meta: BlobMetadata = serde_json::from_slice(&slice)
                 .map_err(|e| BlobError::Engine(format!("Corrupt metadata record: {}", e)))?;
@@ -178,6 +196,53 @@ impl BlobIndex {
             batch.remove(&self.meta_keyspace, &mk);
             if let Some(exp) = meta.expires_at {
                 batch.remove(&self.ttl_keyspace, Self::ttl_key(exp, namespace, key));
+            }
+
+            if versioning {
+                // Archive the current revision, then record a delete marker.
+                let mut archived = meta.clone();
+                if archived.version_id.is_none() {
+                    archived.version_id = Some(crate::models::generate_version_id());
+                }
+                let vid = archived.version_id.clone().unwrap_or_default();
+                let vjson = serde_json::to_vec(&archived)
+                    .map_err(|e| BlobError::Engine(format!("Failed to serialize version: {}", e)))?;
+                batch.insert(
+                    &self.versions_keyspace,
+                    Self::version_key(namespace, key, &vid),
+                    vjson,
+                );
+                let marker = BlobMetadata {
+                    hash: String::new(),
+                    size: 0,
+                    content_type: String::new(),
+                    created_at: now,
+                    inline: true,
+                    expires_at: None,
+                    metadata: std::collections::HashMap::new(),
+                    version_id: Some(crate::models::generate_version_id()),
+                    is_delete_marker: true,
+                    tags: std::collections::HashMap::new(),
+                };
+                let marker_vid = marker.version_id.clone().unwrap_or_default();
+                let marker_json = serde_json::to_vec(&marker)
+                    .map_err(|e| BlobError::Engine(format!("Failed to serialize marker: {}", e)))?;
+                batch.insert(
+                    &self.versions_keyspace,
+                    Self::version_key(namespace, key, &marker_vid),
+                    marker_json,
+                );
+                let is_dir_marker = key.ends_with("/.axiom_dir") || key == ".axiom_dir";
+                if !is_dir_marker {
+                    self.adjust_namespace_counters_in_batch(
+                        &mut batch,
+                        namespace,
+                        Some(meta.size),
+                        None,
+                    )?;
+                }
+                batch.commit()?;
+                return Ok((Some(meta), false));
             }
 
             let should_delete =
@@ -204,6 +269,281 @@ impl BlobIndex {
             Ok((Some(meta), should_delete))
         } else {
             Ok((None, false))
+        }
+    }
+
+    /// Retrieves metadata for a specific version of an object.
+    pub fn get_version_metadata(
+        &self,
+        namespace: &str,
+        key: &str,
+        version_id: &str,
+    ) -> Result<Option<BlobMetadata>, BlobError> {
+        if let Some(cur) = self.get_metadata(namespace, key)? {
+            if cur.version_id.as_deref() == Some(version_id) {
+                return Ok(Some(cur));
+            }
+        }
+        let vk = Self::version_key(namespace, key, version_id);
+        if let Some(slice) = self.versions_keyspace.get(&vk)? {
+            let meta: BlobMetadata = serde_json::from_slice(&slice)
+                .map_err(|e| BlobError::Engine(format!("Corrupt version record: {}", e)))?;
+            Ok(Some(meta))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Lists all versions of an object, newest first, including delete markers.
+    pub fn list_versions(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> Result<Vec<BlobVersionEntry>, BlobError> {
+        let mut entries: Vec<BlobVersionEntry> = Vec::new();
+        let current = self.get_metadata(namespace, key)?;
+        let current_vid = current
+            .as_ref()
+            .and_then(|m| m.version_id.clone())
+            .unwrap_or_default();
+
+        let mut prefix = namespace.as_bytes().to_vec();
+        prefix.push(0);
+        prefix.extend_from_slice(key.as_bytes());
+        prefix.push(0);
+        for guard in self.versions_keyspace.prefix(&prefix) {
+            let (_, raw_val) = guard.into_inner()?;
+            if let Ok(meta) = serde_json::from_slice::<BlobMetadata>(&raw_val) {
+                let vid = meta.version_id.clone().unwrap_or_default();
+                if !current_vid.is_empty() && vid == current_vid {
+                    continue;
+                }
+                entries.push(BlobVersionEntry {
+                    version_id: vid,
+                    is_current: false,
+                    metadata: meta,
+                });
+            }
+        }
+
+        if let Some(meta) = current {
+            entries.push(BlobVersionEntry {
+                version_id: meta.version_id.clone().unwrap_or_default(),
+                is_current: true,
+                metadata: meta,
+            });
+        }
+
+        entries.sort_by(|a, b| {
+            b.is_current
+                .cmp(&a.is_current)
+                .then_with(|| b.metadata.created_at.cmp(&a.metadata.created_at))
+                .then_with(|| b.version_id.cmp(&a.version_id))
+        });
+        Ok(entries)
+    }
+
+    /// Permanently deletes one version. If the current head is deleted, the newest
+    /// remaining non-marker version is promoted to current.
+    /// Returns `(removed_metadata, should_delete_physical)`.
+    pub fn delete_version(
+        &self,
+        namespace: &str,
+        key: &str,
+        version_id: &str,
+    ) -> Result<(Option<BlobMetadata>, bool), BlobError> {
+        let mk = Self::meta_key(namespace, key);
+        let now = Self::now_unix();
+        let current = if let Some(slice) = self.meta_keyspace.get(&mk)? {
+            serde_json::from_slice::<BlobMetadata>(&slice).ok()
+        } else {
+            None
+        };
+
+        if let Some(cur) = current {
+            if cur.version_id.as_deref() == Some(version_id) {
+                let mut batch = self.db.batch();
+                batch.remove(&self.meta_keyspace, &mk);
+                if let Some(exp) = cur.expires_at {
+                    batch.remove(&self.ttl_keyspace, Self::ttl_key(exp, namespace, key));
+                }
+                let should_delete = if !cur.hash.is_empty() {
+                    let del = match self.decrement_refcount_in_batch(
+                        &mut batch,
+                        &cur.hash,
+                        cur.inline,
+                        now,
+                    )? {
+                        Some(r) => r.refcount == 0,
+                        None => true,
+                    };
+                    if del && cur.inline && !cur.hash.is_empty() {
+                        batch.remove(&self.inline_keyspace, cur.hash.as_bytes());
+                    }
+                    del
+                } else {
+                    false
+                };
+                let is_dir_marker = key.ends_with("/.axiom_dir") || key == ".axiom_dir";
+                if !is_dir_marker {
+                    self.adjust_namespace_counters_in_batch(
+                        &mut batch,
+                        namespace,
+                        Some(cur.size),
+                        None,
+                    )?;
+                }
+
+                // Promote the newest remaining non-marker version, if any.
+                let mut candidates: Vec<BlobMetadata> = Vec::new();
+                let mut prefix = namespace.as_bytes().to_vec();
+                prefix.push(0);
+                prefix.extend_from_slice(key.as_bytes());
+                prefix.push(0);
+                for guard in self.versions_keyspace.prefix(&prefix) {
+                    let (raw_k, raw_val) = guard.into_inner()?;
+                    if let Ok(meta) = serde_json::from_slice::<BlobMetadata>(&raw_val) {
+                        if !meta.is_delete_marker {
+                            candidates.push(meta);
+                        } else {
+                            let _ = raw_k;
+                        }
+                    }
+                }
+                candidates.sort_by(|a, b| {
+                    b.created_at
+                        .cmp(&a.created_at)
+                        .then_with(|| {
+                            b.version_id
+                                .as_deref()
+                                .unwrap_or("")
+                                .cmp(a.version_id.as_deref().unwrap_or(""))
+                        })
+                });
+                if let Some(promoted) = candidates.into_iter().next() {
+                    let pvid = promoted.version_id.clone().unwrap_or_default();
+                    let vk = Self::version_key(namespace, key, &pvid);
+                    batch.remove(&self.versions_keyspace, &vk);
+                    let pjson = serde_json::to_vec(&promoted)
+                        .map_err(|e| BlobError::Engine(format!("Failed to serialize version: {}", e)))?;
+                    batch.insert(&self.meta_keyspace, &mk, pjson);
+                    if let Some(exp) = promoted.expires_at {
+                        batch.insert(&self.ttl_keyspace, Self::ttl_key(exp, namespace, key), b"");
+                    }
+                    if !is_dir_marker {
+                        self.adjust_namespace_counters_in_batch(
+                            &mut batch,
+                            namespace,
+                            None,
+                            Some(promoted.size),
+                        )?;
+                    }
+                }
+
+                batch.commit()?;
+                return Ok((Some(cur), should_delete));
+            }
+        }
+
+        let vk = Self::version_key(namespace, key, version_id);
+        if let Some(slice) = self.versions_keyspace.get(&vk)? {
+            let meta: BlobMetadata = serde_json::from_slice(&slice)
+                .map_err(|e| BlobError::Engine(format!("Corrupt version record: {}", e)))?;
+            let mut batch = self.db.batch();
+            batch.remove(&self.versions_keyspace, &vk);
+            let should_delete = if meta.is_delete_marker || meta.hash.is_empty() {
+                false
+            } else {
+                let del = match self.decrement_refcount_in_batch(
+                    &mut batch,
+                    &meta.hash,
+                    meta.inline,
+                    now,
+                )? {
+                    Some(r) => r.refcount == 0,
+                    None => true,
+                };
+                if del && meta.inline {
+                    batch.remove(&self.inline_keyspace, meta.hash.as_bytes());
+                }
+                del
+            };
+            batch.commit()?;
+            return Ok((Some(meta), should_delete));
+        }
+
+        Ok((None, false))
+    }
+
+    /// Removes every archived version record in a namespace and releases their content refs.
+    pub fn purge_versions_for_namespace(&self, namespace: &str) -> Result<u64, BlobError> {
+        let mut prefix = namespace.as_bytes().to_vec();
+        prefix.push(0);
+        let mut records: Vec<(Vec<u8>, BlobMetadata)> = Vec::new();
+        for guard in self.versions_keyspace.prefix(&prefix) {
+            let (raw_key, raw_val) = guard.into_inner()?;
+            if let Ok(meta) = serde_json::from_slice::<BlobMetadata>(&raw_val) {
+                records.push((raw_key.to_vec(), meta));
+            } else {
+                records.push((raw_key.to_vec(), BlobMetadata {
+                    hash: String::new(),
+                    size: 0,
+                    content_type: String::new(),
+                    created_at: 0,
+                    inline: true,
+                    expires_at: None,
+                    metadata: std::collections::HashMap::new(),
+                    version_id: None,
+                    is_delete_marker: true,
+                    tags: std::collections::HashMap::new(),
+                }));
+            }
+        }
+        let count = records.len() as u64;
+        if records.is_empty() {
+            return Ok(0);
+        }
+        let mut batch = self.db.batch();
+        let now = Self::now_unix();
+        for (raw_key, meta) in records {
+            batch.remove(&self.versions_keyspace, raw_key);
+            if !meta.is_delete_marker && !meta.hash.is_empty() {
+                let should_delete = match self.decrement_refcount_in_batch(
+                    &mut batch,
+                    &meta.hash,
+                    meta.inline,
+                    now,
+                )? {
+                    Some(r) => r.refcount == 0,
+                    None => true,
+                };
+                if should_delete && meta.inline {
+                    batch.remove(&self.inline_keyspace, meta.hash.as_bytes());
+                }
+            }
+        }
+        batch.commit()?;
+        Ok(count)
+    }
+
+    /// Replaces the tags on the current object head without creating a new version.
+    pub fn set_tags(
+        &self,
+        namespace: &str,
+        key: &str,
+        tags: std::collections::HashMap<String, String>,
+    ) -> Result<Option<BlobMetadata>, BlobError> {
+        let mk = Self::meta_key(namespace, key);
+        if let Some(slice) = self.meta_keyspace.get(&mk)? {
+            let mut meta: BlobMetadata = serde_json::from_slice(&slice)
+                .map_err(|e| BlobError::Engine(format!("Corrupt metadata record: {}", e)))?;
+            meta.tags = tags;
+            let json = serde_json::to_vec(&meta)
+                .map_err(|e| BlobError::Engine(format!("Failed to serialize metadata: {}", e)))?;
+            self.meta_keyspace.insert(&mk, json)?;
+            Ok(Some(meta))
+        } else {
+            Ok(None)
         }
     }
 

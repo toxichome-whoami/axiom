@@ -109,6 +109,28 @@ impl BlobIndex {
             }
         }
 
+        // Archived versions also hold content references, but they do not count
+        // toward current namespace object/byte counters.
+        for guard in self.versions_keyspace.iter() {
+            let (_, raw_val) = guard.into_inner()?;
+            let Ok(meta) = serde_json::from_slice::<BlobMetadata>(&raw_val) else {
+                continue;
+            };
+            if meta.is_delete_marker || meta.hash.is_empty() {
+                continue;
+            }
+            let entry = expected_refs.entry(meta.hash.clone()).or_insert((
+                0,
+                meta.size,
+                meta.created_at,
+                meta.inline,
+            ));
+            entry.0 += 1;
+            if !meta.inline {
+                entry.3 = false;
+            }
+        }
+
         let mut batch = self.db.batch();
         let mut repaired_refs = 0usize;
         let mut repaired_ns = 0usize;

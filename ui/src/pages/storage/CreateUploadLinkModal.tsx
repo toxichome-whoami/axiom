@@ -29,10 +29,10 @@ export interface CreateUploadLinkModalProps {
 }
 
 const TTL_PRESETS = [
+  { label: "5 min", seconds: 300 },
   { label: "1 hour", seconds: 3600 },
   { label: "6 hours", seconds: 21600 },
   { label: "24 hours", seconds: 86400 },
-  { label: "7 days", seconds: 604800 },
   { label: "Custom", seconds: 0 },
 ];
 
@@ -146,8 +146,8 @@ export function CreateUploadLinkModal({
       ttl = Math.round(parsed * 3600);
     }
 
-    if (ttl < 60 || ttl > 86400 * 30) {
-      setCreateError("Duration must be between 1 minute and 30 days");
+    if (ttl < 60 || ttl > 86400) {
+      setCreateError("Duration must be between 1 minute and 24 hours");
       return;
     }
 
@@ -441,6 +441,7 @@ export function CreateUploadLinkModal({
                         <input
                           type="number"
                           min="0.5"
+                          max="24"
                           step="0.5"
                           value={customHours}
                           onChange={(e) => setCustomHours(e.target.value)}
@@ -448,7 +449,7 @@ export function CreateUploadLinkModal({
                           className="w-24 h-8 px-2.5 rounded-[6px] bg-[#141414] border border-[#262626] focus:border-[#3b82f6] text-white text-[13px] font-sans outline-none"
                         />
                         <span className="text-[13px] font-sans text-[#8c8c8c]">
-                          hours
+                          hours (up to 24)
                         </span>
                       </div>
                     )}

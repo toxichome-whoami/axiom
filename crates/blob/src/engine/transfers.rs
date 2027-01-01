@@ -64,6 +64,9 @@ impl BlobEngine {
             inline: src_meta.inline,
             expires_at: src_meta.expires_at,
             metadata: src_meta.metadata.clone(),
+            version_id: Some(crate::models::generate_version_id()),
+            is_delete_marker: false,
+            tags: src_meta.tags.clone(),
         };
 
         let (_ref, orphaned) = self.index.commit_put(dest_ns, dest_key, &dest_meta)?;

@@ -32,6 +32,7 @@ impl BlobIndex {
                         cors_origins: Vec::new(),
                         total_objects: 0,
                         total_bytes: 0,
+                        versioning: false,
                     },
                     true,
                 )
@@ -82,6 +83,7 @@ impl BlobIndex {
                 cors_origins: Vec::new(),
                 total_objects: 0,
                 total_bytes: 0,
+                versioning: false,
             }
         };
 
@@ -124,6 +126,7 @@ impl BlobIndex {
                 cors_origins: Vec::new(),
                 total_objects: 0,
                 total_bytes: 0,
+                versioning: false,
             };
             let bytes = serde_json::to_vec(&record)
                 .map_err(|e| BlobError::Engine(format!("Failed to serialize namespace: {}", e)))?;
@@ -151,6 +154,7 @@ impl BlobIndex {
                 cors_origins: Vec::new(),
                 total_objects: 0,
                 total_bytes: 0,
+                versioning: false,
             };
             let bytes = serde_json::to_vec(&record)
                 .map_err(|e| BlobError::Engine(format!("Failed to serialize namespace: {}", e)))?;
@@ -185,6 +189,7 @@ impl BlobIndex {
             cors_origins: Vec::new(),
             total_objects: 0,
             total_bytes: 0,
+            versioning: false,
         };
         let bytes = serde_json::to_vec(&record)
             .map_err(|e| BlobError::Engine(format!("Failed to serialize namespace: {}", e)))?;
@@ -197,6 +202,7 @@ impl BlobIndex {
             total_bytes: 0,
             is_public,
             cors_origins: Vec::new(),
+            versioning: false,
         })
     }
 
@@ -214,6 +220,7 @@ impl BlobIndex {
                 total_bytes: r.total_bytes,
                 is_public: r.is_public,
                 cors_origins: r.cors_origins,
+                versioning: r.versioning,
             }))
         } else {
             // Check if any legacy objects exist under this namespace prefix
@@ -248,6 +255,7 @@ impl BlobIndex {
                     cors_origins: Vec::new(),
                     total_objects: 0,
                     total_bytes: 0,
+                    versioning: false,
                 },
                 false,
             )
@@ -293,6 +301,7 @@ impl BlobIndex {
             total_bytes,
             is_public: updated_rec.is_public,
             cors_origins: updated_rec.cors_origins,
+            versioning: updated_rec.versioning,
         }))
     }
 
@@ -312,6 +321,7 @@ impl BlobIndex {
                     total_bytes: rec.total_bytes,
                     is_public: rec.is_public,
                     cors_origins: rec.cors_origins,
+                    versioning: rec.versioning,
                 });
             } else if let Ok(name) = std::str::from_utf8(&raw_key) {
                 result.push(NamespaceInfo {
@@ -322,6 +332,7 @@ impl BlobIndex {
                     total_bytes: 0,
                     is_public: false,
                     cors_origins: Vec::new(),
+                    versioning: false,
                 });
             }
         }
@@ -351,6 +362,7 @@ impl BlobIndex {
     }
 
     /// Updates namespace quota, visibility (is_public), CORS, or renames namespace.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_namespace(
         &self,
         name: &str,
@@ -358,6 +370,7 @@ impl BlobIndex {
         max_bytes: Option<Option<u64>>,
         is_public: Option<bool>,
         cors_origins: Option<Vec<String>>,
+        versioning: Option<bool>,
     ) -> Result<NamespaceInfo, BlobError> {
         let mut info = self
             .get_namespace_info(name)?
@@ -391,6 +404,22 @@ impl BlobIndex {
                     self.meta_keyspace.remove(&*old_key)?;
                 }
 
+                // Re-key stored versions for the renamed namespace
+                let mut old_ver_prefix = name.as_bytes().to_vec();
+                old_ver_prefix.push(0);
+                let mut versions_to_migrate = Vec::new();
+                for guard in self.versions_keyspace.prefix(&old_ver_prefix) {
+                    let (raw_key, raw_val) = guard.into_inner()?;
+                    if let Some((_, key, vid)) = Self::parse_version_key(&raw_key) {
+                        versions_to_migrate.push((raw_key, key, vid, raw_val));
+                    }
+                }
+                for (old_key, key, vid, raw_val) in versions_to_migrate {
+                    let new_vk = Self::version_key(nn, &key, &vid);
+                    self.versions_keyspace.insert(&new_vk, &*raw_val)?;
+                    self.versions_keyspace.remove(&*old_key)?;
+                }
+
                 // Remove old namespace record
                 self.namespaces_keyspace.remove(name.as_bytes())?;
                 nn
@@ -408,6 +437,7 @@ impl BlobIndex {
 
         let new_is_public = is_public.unwrap_or(info.is_public);
         let new_cors = cors_origins.unwrap_or(info.cors_origins);
+        let new_versioning = versioning.unwrap_or(info.versioning);
 
         let record = NamespaceRecord {
             name: target_name.to_string(),
@@ -424,6 +454,7 @@ impl BlobIndex {
             cors_origins: new_cors.clone(),
             total_objects: info.total_objects,
             total_bytes: info.total_bytes,
+            versioning: new_versioning,
         };
 
         let bytes = serde_json::to_vec(&record)
@@ -435,6 +466,7 @@ impl BlobIndex {
         info.max_bytes = new_max_bytes;
         info.is_public = new_is_public;
         info.cors_origins = new_cors;
+        info.versioning = new_versioning;
         Ok(info)
     }
 

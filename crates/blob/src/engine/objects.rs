@@ -148,6 +148,9 @@ impl BlobEngine {
             inline: is_inline,
             expires_at,
             metadata: metadata.unwrap_or_default(),
+            version_id: Some(crate::models::generate_version_id()),
+            is_delete_marker: false,
+            tags: std::collections::HashMap::new(),
         };
 
         let (_ref, _orphaned) = self.index.commit_put(namespace, key, &meta)?;
@@ -265,6 +268,9 @@ impl BlobEngine {
             inline: is_inline,
             expires_at,
             metadata: metadata.unwrap_or_default(),
+            version_id: Some(crate::models::generate_version_id()),
+            is_delete_marker: false,
+            tags: std::collections::HashMap::new(),
         };
 
         let (_ref, _orphaned) = self
@@ -425,6 +431,82 @@ impl BlobEngine {
                 Ok((meta, file_bytes))
             }
         }
+    }
+
+    /// Retrieves metadata for a specific object version.
+    pub fn head_version(
+        &self,
+        namespace: &str,
+        key: &str,
+        version_id: &str,
+    ) -> Result<BlobMetadata, BlobError> {
+        validate_namespace(namespace)?;
+        validate_key(key)?;
+        let meta = self
+            .index
+            .get_version_metadata(namespace, key, version_id)?
+            .ok_or_else(|| BlobError::NotFound {
+                namespace: namespace.to_string(),
+                key: format!("{} (version {})", key, version_id),
+            })?;
+        if meta.is_delete_marker {
+            return Err(BlobError::NotFound {
+                namespace: namespace.to_string(),
+                key: format!("{} (delete marker {})", key, version_id),
+            });
+        }
+        Ok(meta)
+    }
+
+    /// Lists all versions of an object, newest first.
+    pub fn list_versions(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> Result<Vec<crate::models::BlobVersionEntry>, BlobError> {
+        validate_namespace(namespace)?;
+        validate_key(key)?;
+        self.index.list_versions(namespace, key)
+    }
+
+    /// Permanently deletes a specific version of an object.
+    pub async fn delete_version(
+        &self,
+        namespace: &str,
+        key: &str,
+        version_id: &str,
+    ) -> Result<bool, BlobError> {
+        validate_namespace(namespace)?;
+        validate_key(key)?;
+        let (removed, _should_delete) =
+            self.index.delete_version(namespace, key, version_id)?;
+        Ok(removed.is_some())
+    }
+
+    /// Returns the tags of the current object head.
+    pub fn get_tags(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> Result<std::collections::HashMap<String, String>, BlobError> {
+        Ok(self.head(namespace, key)?.tags)
+    }
+
+    /// Replaces the tags of the current object head without creating a new version.
+    pub fn set_tags(
+        &self,
+        namespace: &str,
+        key: &str,
+        tags: std::collections::HashMap<String, String>,
+    ) -> Result<BlobMetadata, BlobError> {
+        validate_namespace(namespace)?;
+        validate_key(key)?;
+        self.index
+            .set_tags(namespace, key, tags)?
+            .ok_or_else(|| BlobError::NotFound {
+                namespace: namespace.to_string(),
+                key: key.to_string(),
+            })
     }
 
     /// Retrieves metadata only for an object key.

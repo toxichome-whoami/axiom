@@ -44,6 +44,7 @@ impl BlobEngine {
     }
 
     /// Updates quota, visibility (is_public), CORS, or renames a namespace.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_namespace(
         &self,
         name: &str,
@@ -51,13 +52,20 @@ impl BlobEngine {
         max_bytes: Option<Option<u64>>,
         is_public: Option<bool>,
         cors_origins: Option<Vec<String>>,
+        versioning: Option<bool>,
     ) -> Result<NamespaceInfo, BlobError> {
         validate_namespace(name)?;
         if let Some(nn) = new_name {
             validate_namespace(nn)?;
         }
-        self.index
-            .update_namespace(name, new_name, max_bytes, is_public, cors_origins)
+        self.index.update_namespace(
+            name,
+            new_name,
+            max_bytes,
+            is_public,
+            cors_origins,
+            versioning,
+        )
     }
 
     /// Deletes a namespace and purges all objects inside it.
@@ -80,6 +88,8 @@ impl BlobEngine {
                 break;
             }
         }
+        // Purge archived versions (delete markers and old revisions) for the namespace.
+        let _ = self.index.purge_versions_for_namespace(namespace)?;
         self.index.remove_namespace_record(namespace)?;
         Ok(deleted_count)
     }

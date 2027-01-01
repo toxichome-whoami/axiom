@@ -131,6 +131,9 @@ export interface BlobMetadata {
   content_type: string;
   created_at: number;
   inline: boolean;
+  version_id?: string;
+  is_delete_marker?: boolean;
+  tags?: Record<string, string>;
 }
 
 export interface BlobEntry {
@@ -200,6 +203,19 @@ export interface NamespaceInfo {
   total_bytes: number;
   is_public?: boolean;
   cors_origins?: string[];
+  versioning?: boolean;
+}
+
+export interface BlobVersionEntry {
+  version_id: string;
+  is_current: boolean;
+  hash: string;
+  size: number;
+  content_type: string;
+  created_at: number;
+  inline: boolean;
+  is_delete_marker?: boolean;
+  tags?: Record<string, string>;
 }
 
 export interface NamespaceUsage {

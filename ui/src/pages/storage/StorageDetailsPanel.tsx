@@ -20,9 +20,17 @@ import {
   HardDrive,
   Share2,
   Eye,
+  Tag,
+  History,
+  Plus,
 } from "lucide-react";
 import { StorageItem } from "./types";
-import { NamespaceInfo, NamespaceUsage } from "../../types";
+import {
+  BlobVersionEntry,
+  NamespaceInfo,
+  NamespaceUsage,
+} from "../../types";
+import { api } from "../../api/client";
 import { getFileIcon } from "./fileIcon";
 import { formatBytes } from "./format";
 
@@ -47,6 +55,7 @@ export interface StorageDetailsPanelProps {
   onCopyText: (text: string, id: string) => void;
   copiedKey: string | null;
   isCurrentFolderOverview?: boolean;
+  onDataChanged?: () => void | Promise<void>;
 }
 
 export function StorageDetailsPanel({
@@ -70,7 +79,161 @@ export function StorageDetailsPanel({
   onCopyText,
   copiedKey,
   isCurrentFolderOverview = false,
+  onDataChanged,
 }: StorageDetailsPanelProps) {
+  const [tags, setTags] = useState<Record<string, string>>({});
+  const [tagKey, setTagKey] = useState("");
+  const [tagValue, setTagValue] = useState("");
+  const [tagsLoading, setTagsLoading] = useState(false);
+  const [tagsSaving, setTagsSaving] = useState(false);
+  const [tagsError, setTagsError] = useState<string | null>(null);
+
+  const [versions, setVersions] = useState<BlobVersionEntry[]>([]);
+  const [versionsLoading, setVersionsLoading] = useState(false);
+  const [versionsError, setVersionsError] = useState<string | null>(null);
+  const [busyVersionId, setBusyVersionId] = useState<string | null>(null);
+
+  const selectedFileKey =
+    selectedItem && selectedItem.type === "file" ? selectedItem.fullKey : null;
+
+  useEffect(() => {
+    if (!isOpen || !selectedFileKey) {
+      setTags({});
+      setVersions([]);
+      setTagsError(null);
+      setVersionsError(null);
+      return;
+    }
+    let cancelled = false;
+    const ns = activeNamespace;
+    const key = selectedFileKey;
+    setTags({});
+    setVersions([]);
+    setTagsError(null);
+    setVersionsError(null);
+    setTagsLoading(true);
+    setVersionsLoading(true);
+    api
+      .getBlobTags(ns, key)
+      .then((res) => {
+        if (!cancelled) setTags(res.tags || {});
+      })
+      .catch((err: unknown) => {
+        if (!cancelled)
+          setTagsError(err instanceof Error ? err.message : "Failed to load tags");
+      })
+      .finally(() => {
+        if (!cancelled) setTagsLoading(false);
+      });
+    api
+      .listBlobVersions(ns, key)
+      .then((res) => {
+        if (!cancelled) setVersions(res.versions || []);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled)
+          setVersionsError(
+            err instanceof Error ? err.message : "Failed to load versions",
+          );
+      })
+      .finally(() => {
+        if (!cancelled) setVersionsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, activeNamespace, selectedFileKey]);
+
+  const reloadVersions = async () => {
+    if (!selectedFileKey) return;
+    try {
+      const res = await api.listBlobVersions(activeNamespace, selectedFileKey);
+      setVersions(res.versions || []);
+    } catch (err: unknown) {
+      setVersionsError(
+        err instanceof Error ? err.message : "Failed to load versions",
+      );
+    }
+  };
+
+  const saveTags = async (nextTags: Record<string, string>) => {
+    if (!selectedFileKey) return;
+    setTagsSaving(true);
+    setTagsError(null);
+    try {
+      const meta = await api.setBlobTags(
+        activeNamespace,
+        selectedFileKey,
+        nextTags,
+      );
+      const saved = meta.tags || nextTags;
+      setTags(saved);
+      await onDataChanged?.();
+    } catch (err: unknown) {
+      setTagsError(err instanceof Error ? err.message : "Failed to save tags");
+    } finally {
+      setTagsSaving(false);
+    }
+  };
+
+  const handleAddTag = async () => {
+    const k = tagKey.trim();
+    if (!k) return;
+    await saveTags({ ...tags, [k]: tagValue });
+    setTagKey("");
+    setTagValue("");
+  };
+
+  const handleRemoveTag = async (key: string) => {
+    const next = { ...tags };
+    delete next[key];
+    await saveTags(next);
+  };
+
+  const handleDownloadVersion = async (versionId: string) => {
+    if (!selectedFileKey) return;
+    setBusyVersionId(versionId);
+    try {
+      const blob = await api.downloadBlob(
+        activeNamespace,
+        selectedFileKey,
+        versionId,
+      );
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = selectedFileKey.split("/").pop() || "blob.bin";
+      document.body.appendChild(a);
+      a.click();
+      window.URL.revokeObjectURL(url);
+      document.body.removeChild(a);
+    } catch (err: unknown) {
+      setVersionsError(
+        err instanceof Error ? err.message : "Failed to download version",
+      );
+    } finally {
+      setBusyVersionId(null);
+    }
+  };
+
+  const handleDeleteVersion = async (versionId: string) => {
+    if (!selectedFileKey) return;
+    if (!window.confirm("Delete this version permanently?")) return;
+    setBusyVersionId(versionId);
+    setVersionsError(null);
+    try {
+      await api.deleteBlobVersion(activeNamespace, selectedFileKey, versionId);
+      await reloadVersions();
+      await onDataChanged?.();
+    } catch (err: unknown) {
+      setVersionsError(
+        err instanceof Error ? err.message : "Failed to delete version",
+      );
+    } finally {
+      setBusyVersionId(null);
+    }
+  };
+
   // Close panel on Escape key
   useEffect(() => {
     if (!isOpen) return;
@@ -368,6 +531,187 @@ export function StorageDetailsPanel({
                 )}
               </div>
             </div>
+
+            {/* Tags (Files Only) */}
+            {selectedItem.type === "file" && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between px-0.5">
+                  <span className="text-[13.5px] font-medium text-white flex items-center gap-1.5 font-sans">
+                    <Tag className="w-3.5 h-3.5 text-[#8c8c8c]" />
+                    Tags
+                  </span>
+                  {Object.keys(tags).length > 0 && !tagsSaving && (
+                    <button
+                      type="button"
+                      onClick={() => saveTags({})}
+                      className="text-[12px] text-[#8c8c8c] hover:text-white cursor-pointer font-sans"
+                    >
+                      Clear all
+                    </button>
+                  )}
+                </div>
+
+                <div className="rounded-[8px] bg-[#141414] border border-[#222222] p-3 space-y-2.5 font-sans">
+                  {tagsLoading ? (
+                    <div className="text-[12px] text-[#8c8c8c]">
+                      Loading tags...
+                    </div>
+                  ) : Object.keys(tags).length === 0 ? (
+                    <div className="text-[12px] text-[#777777]">
+                      No tags yet.
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {Object.entries(tags).map(([k, v]) => (
+                        <div
+                          key={k}
+                          className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-[6px] bg-[#0c0c0c] border border-[#1f1f1f]"
+                        >
+                          <span className="text-[12px] text-[#cccccc] break-all">
+                            <span className="text-[#8c8c8c]">{k}:</span> {v}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={tagsSaving}
+                            onClick={() => handleRemoveTag(k)}
+                            title="Remove tag"
+                            className="text-[#777777] hover:text-rose-400 cursor-pointer shrink-0 disabled:opacity-40"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={tagKey}
+                      onChange={(e) => setTagKey(e.target.value)}
+                      placeholder="key"
+                      className="w-[34%] h-8 px-2 rounded-[6px] bg-[#0c0c0c] border border-[#262626] focus:border-[#383838] text-[12px] text-white outline-none"
+                    />
+                    <input
+                      type="text"
+                      value={tagValue}
+                      onChange={(e) => setTagValue(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") handleAddTag();
+                      }}
+                      placeholder="value"
+                      className="flex-1 min-w-0 h-8 px-2 rounded-[6px] bg-[#0c0c0c] border border-[#262626] focus:border-[#383838] text-[12px] text-white outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={!tagKey.trim() || tagsSaving}
+                      onClick={handleAddTag}
+                      title="Add or update tag"
+                      className="h-8 w-8 rounded-[6px] bg-[#1a1a1a] hover:bg-[#242424] border border-[#2a2a2a] text-[#cccccc] hover:text-white flex items-center justify-center cursor-pointer shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  {tagsError && (
+                    <p className="text-[12px] text-rose-400">{tagsError}</p>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Version History (Files Only) */}
+            {selectedItem.type === "file" && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between px-0.5">
+                  <span className="text-[13.5px] font-medium text-white flex items-center gap-1.5 font-sans">
+                    <History className="w-3.5 h-3.5 text-[#8c8c8c]" />
+                    Versions
+                  </span>
+                  <button
+                    type="button"
+                    onClick={reloadVersions}
+                    className="text-[12px] text-[#8c8c8c] hover:text-white cursor-pointer inline-flex items-center gap-1 font-sans"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    Refresh
+                  </button>
+                </div>
+
+                <div className="rounded-[8px] bg-[#141414] border border-[#222222] divide-y divide-[#1f1f1f] font-sans">
+                  {versionsLoading ? (
+                    <div className="px-3 py-2.5 text-[12px] text-[#8c8c8c]">
+                      Loading versions...
+                    </div>
+                  ) : versions.length === 0 ? (
+                    <div className="px-3 py-2.5 text-[12px] text-[#777777]">
+                      No version history.
+                    </div>
+                  ) : (
+                    versions.map((ver) => (
+                      <div
+                        key={ver.version_id || `${ver.created_at}-${ver.hash}`}
+                        className="px-3 py-2 space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {ver.is_delete_marker ? (
+                                <span className="px-1.5 py-0.5 rounded-[4px] text-[10.5px] bg-rose-950/40 border border-rose-900/50 text-rose-400 font-medium">
+                                  Delete marker
+                                </span>
+                              ) : (
+                                <span className="text-[12px] text-[#cccccc] truncate max-w-[150px] font-mono">
+                                  {ver.version_id || "legacy"}
+                                </span>
+                              )}
+                              {ver.is_current && (
+                                <span className="px-1.5 py-0.5 rounded-[4px] text-[10.5px] bg-emerald-950/40 border border-emerald-900/50 text-emerald-400 font-medium">
+                                  Current
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11.5px] text-[#8c8c8c] mt-0.5 tabular-nums">
+                              {new Date(ver.created_at * 1000).toLocaleString()}
+                              {!ver.is_delete_marker &&
+                                ` · ${formatBytes(ver.size || 0)}`}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {!ver.is_delete_marker && (
+                              <button
+                                type="button"
+                                disabled={busyVersionId === ver.version_id}
+                                onClick={() =>
+                                  handleDownloadVersion(ver.version_id)
+                                }
+                                title="Download this version"
+                                className="h-7 w-7 rounded-[6px] bg-[#1a1a1a] hover:bg-[#242424] border border-[#2a2a2a] text-[#cccccc] hover:text-white flex items-center justify-center cursor-pointer disabled:opacity-40"
+                              >
+                                <Download className="w-3 h-3" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={busyVersionId === ver.version_id}
+                              onClick={() => handleDeleteVersion(ver.version_id)}
+                              title="Delete this version"
+                              className="h-7 w-7 rounded-[6px] bg-[#1a1213] hover:bg-[#281417] border border-[#3e1a1e] hover:border-[#5c2229] text-[#f87171] hover:text-white flex items-center justify-center cursor-pointer disabled:opacity-40"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                  {versionsError && (
+                    <div className="px-3 py-2 text-[12px] text-rose-400">
+                      {versionsError}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
 
             {/* Checksum & Cryptographic Integrity Card (Files Only) */}
             {selectedItem.type === "file" && selectedItem.hash && (

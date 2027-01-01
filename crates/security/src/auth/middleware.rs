@@ -98,20 +98,26 @@ pub async fn auth_middleware(mut req: Request, next: Next) -> Result<Response, A
         let query = req.uri().query().unwrap_or("");
         let mut ticket_sig: Option<String> = None;
         let mut ticket_exp_str: Option<String> = None;
+        let mut has_version_id = false;
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
-                if k == "ticket_sig" {
+                let decoded_k = urlencoding::decode(k)
+                    .unwrap_or(std::borrow::Cow::Borrowed(k))
+                    .into_owned();
+                if decoded_k == "ticket_sig" {
                     ticket_sig = Some(
                         urlencoding::decode(v)
                             .unwrap_or(std::borrow::Cow::Borrowed(v))
                             .into_owned(),
                     );
-                } else if k == "ticket_exp" {
+                } else if decoded_k == "ticket_exp" {
                     ticket_exp_str = Some(
                         urlencoding::decode(v)
                             .unwrap_or(std::borrow::Cow::Borrowed(v))
                             .into_owned(),
                     );
+                } else if decoded_k == "version_id" {
+                    has_version_id = true;
                 }
             }
         }
@@ -145,6 +151,19 @@ pub async fn auth_middleware(mut req: Request, next: Next) -> Result<Response, A
         let decoded_ns = urlencoding::decode(ns).unwrap_or(std::borrow::Cow::Borrowed(ns));
         let decoded_key = urlencoding::decode(key).unwrap_or(std::borrow::Cow::Borrowed(key));
 
+        // Ticket signatures sign the object key only. Never let a ticket authenticate
+        // subresource routes where the extra path segment would be parsed as part of the key.
+        let is_subresource_route = ["tags/", "versions/", "verify/"]
+            .iter()
+            .any(|prefix| decoded_key.starts_with(prefix));
+        if is_subresource_route {
+            return Err(AxiomError::new(
+                "AUTH_TICKET_FORBIDDEN",
+                "Capability tickets cannot access blob subresources",
+                axum::http::StatusCode::FORBIDDEN,
+            ));
+        }
+
         let op = match *req.method() {
             axum::http::Method::GET | axum::http::Method::HEAD => "READ",
             axum::http::Method::PUT => "WRITE",
@@ -160,6 +179,14 @@ pub async fn auth_middleware(mut req: Request, next: Next) -> Result<Response, A
             return Err(AxiomError::new(
                 "AUTH_TICKET_INVALID",
                 &format!("Capability ticket verification failed: {}", e),
+                axum::http::StatusCode::FORBIDDEN,
+            ));
+        }
+
+        if has_version_id {
+            return Err(AxiomError::new(
+                "AUTH_TICKET_FORBIDDEN",
+                "Capability tickets cannot access object versions",
                 axum::http::StatusCode::FORBIDDEN,
             ));
         }

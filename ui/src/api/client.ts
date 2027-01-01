@@ -658,6 +658,7 @@ export const api = {
       max_bytes?: number | null;
       is_public?: boolean;
       cors_origins?: string[];
+      versioning?: boolean;
     },
   ) =>
     request<NamespaceInfo>(
@@ -666,6 +667,56 @@ export const api = {
         method: "PATCH",
         body: JSON.stringify(data),
       },
+    ),
+  listBlobVersions: (namespace: string, key: string) =>
+    request<{
+      namespace: string;
+      key: string;
+      versions: import("../types").BlobVersionEntry[];
+    }>(
+      `/api/v1/blobs/objects/${encodeURIComponent(namespace)}/versions/${key
+        .split("/")
+        .map(encodeURIComponent)
+        .join("/")}`,
+    ),
+  deleteBlobVersion: (namespace: string, key: string, versionId: string) =>
+    request<{ deleted: boolean; version_id?: string }>(
+      `/api/v1/blobs/objects/${encodeURIComponent(namespace)}/${key
+        .split("/")
+        .map(encodeURIComponent)
+        .join("/")}?version_id=${encodeURIComponent(versionId)}`,
+      { method: "DELETE" },
+    ),
+  getBlobTags: (namespace: string, key: string) =>
+    request<{
+      namespace: string;
+      key: string;
+      tags: Record<string, string>;
+    }>(
+      `/api/v1/blobs/objects/${encodeURIComponent(namespace)}/tags/${key
+        .split("/")
+        .map(encodeURIComponent)
+        .join("/")}`,
+    ),
+  setBlobTags: (
+    namespace: string,
+    key: string,
+    tags: Record<string, string>,
+  ) =>
+    request<BlobMetadata>(
+      `/api/v1/blobs/objects/${encodeURIComponent(namespace)}/tags/${key
+        .split("/")
+        .map(encodeURIComponent)
+        .join("/")}`,
+      { method: "PUT", body: JSON.stringify({ tags }) },
+    ),
+  deleteBlobTags: (namespace: string, key: string) =>
+    request<BlobMetadata>(
+      `/api/v1/blobs/objects/${encodeURIComponent(namespace)}/tags/${key
+        .split("/")
+        .map(encodeURIComponent)
+        .join("/")}`,
+      { method: "DELETE" },
     ),
   deleteBlobNamespace: (name: string) =>
     request<{ deleted_objects: number }>(
@@ -1002,10 +1053,17 @@ export const api = {
     const sanitizedKey = key.split("/").map(encodeURIComponent).join("/");
     return `/api/v1/blobs/objects/${encodeURIComponent(namespace)}/${sanitizedKey}`;
   },
-  downloadBlob: async (namespace: string, key: string) => {
+  downloadBlob: async (
+    namespace: string,
+    key: string,
+    versionId?: string,
+  ) => {
     const token = getSessionToken();
     const sanitizedKey = key.split("/").map(encodeURIComponent).join("/");
-    const url = `/api/v1/blobs/objects/${encodeURIComponent(namespace)}/${sanitizedKey}`;
+    const suffix = versionId
+      ? `?version_id=${encodeURIComponent(versionId)}`
+      : "";
+    const url = `/api/v1/blobs/objects/${encodeURIComponent(namespace)}/${sanitizedKey}${suffix}`;
     const res = await fetch(url, {
       headers:
         token && token !== "undefined"

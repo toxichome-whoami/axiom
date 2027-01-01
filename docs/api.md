@@ -51,7 +51,7 @@ Axiom has four planes, each with its own credential.
 | **Data**              | `/api/v1/*`      | `X-Axiom-Key: <base64(name:secret)>`     | Machine-to-machine, scoped API key                  |
 | **Control**           | `/admin/v1/*`    | `Authorization: Bearer <session-token>`  | 32-character token from `POST /admin/v1/auth/login` |
 | **Cluster mesh**      | `/internal/v1/*` | `X-Axiom-Signature: <hex(HMAC-SHA256)>`  | Node-to-node only; not for application use          |
-| **Capability ticket** | blob URLs        | `?ticket=v1.<ns>.<key>.<op>.<exp>.<sig>` | Pre-signed, time-limited, delegated access          |
+| **Capability ticket** | blob URLs        | `?ticket_sig=<sig>&ticket_exp=<unix>` | Pre-signed, time-limited, delegated access          |
 
 ### Administrative PBAC
 
@@ -163,10 +163,14 @@ List endpoints use **keyset (cursor) pagination**: pass `limit` and `cursor`; re
 | POST                             | `/blobs/objects/:ns/move`                   | In-namespace atomic relocate (`src_key`, `dest_key`)                |
 | POST                             | `/blobs/objects/:ns/batch-delete`           | Delete by explicit key list or directory prefix                     |
 | POST                             | `/blobs/objects/:ns/verify/*key`            | Verify BLAKE3 integrity of the on-disk blob                         |
+| GET                              | `/blobs/objects/:ns/versions/*key`          | List object versions (`is_current`, delete markers), newest first  |
+| GET                              | `/blobs/objects/:ns/tags/*key`              | Read object tags                                                    |
+| PUT                              | `/blobs/objects/:ns/tags/*key`              | Replace object tags (`{ "tags": { ... } }`) without a new version  |
+| DELETE                           | `/blobs/objects/:ns/tags/*key`              | Remove all object tags                                              |
 | PUT                              | `/blobs/objects/:ns/*key`                   | Upload object or create directory marker (auto-dedup)               |
-| GET                              | `/blobs/objects/:ns/*key`                   | Stream object (`Range`, ETag, tickets)                              |
-| HEAD                             | `/blobs/objects/:ns/*key`                   | Size, content-type, ETag, last-modified                             |
-| DELETE                           | `/blobs/objects/:ns/*key`                   | Delete object; decrements CAS reference count                       |
+| GET                              | `/blobs/objects/:ns/*key`                   | Stream object (`Range`, ETag, tickets, optional `?version_id=`)     |
+| HEAD                             | `/blobs/objects/:ns/*key`                   | Size, content-type, ETag, last-modified, optional `?version_id=`    |
+| DELETE                           | `/blobs/objects/:ns/*key`                   | Delete current object or one version with `?version_id=`            |
 | **Blob: uploads**                |                                             |                                                                     |
 | POST                             | `/blobs/uploads/:ns`                        | Start resumable session (`key`, `content_type`, `total_bytes`)      |
 | POST                             | `/blobs/uploads/:ns/sign`                   | Generate a pre-signed direct-upload URL                             |
@@ -176,7 +180,7 @@ List endpoints use **keyset (cursor) pagination**: pass `limit` and `cursor`; re
 | POST                             | `/blobs/uploads/:ns/:upload_id/complete`    | Finalize and assemble into the CAS store                            |
 | DELETE                           | `/blobs/uploads/:ns/:upload_id`             | Abort and clean up staged chunks                                    |
 | **Blob: tickets**                |                                             |                                                                     |
-| GET                              | `/blobs/tickets/:ns`                        | List tickets (cursor pagination)                                    |
+| GET                              | `/blobs/tickets/:ns`                        | List tickets (requires WRITE; cursor pagination)                    |
 | POST                             | `/blobs/tickets/:ns`                        | Mint a ticket (`key`, `operation`, `ttl_seconds`)                   |
 | POST                             | `/blobs/tickets/:ns/:signature/revoke`      | Revoke immediately (RAM and SQLite)                                 |
 | POST                             | `/blobs/tickets/:ns/:signature/enable`      | Restore a revoked ticket                                            |
@@ -521,9 +525,9 @@ Content-Type: application/json
 }
 ```
 
-`expires_at` is a Unix timestamp (seconds).
+`expires_at` is a Unix timestamp (seconds). Ticket lifetime is limited to 1 minute – 24 hours.
 
-**List** (keyset pagination): `GET /api/v1/blobs/tickets/media?limit=25&cursor=1761400000_42`
+**List** (requires WRITE on the namespace; keyset pagination): `GET /api/v1/blobs/tickets/media?limit=25&cursor=1761400000_42`
 
 **Revoke**: `POST /api/v1/blobs/tickets/media/sig_abc123def456/revoke`
 

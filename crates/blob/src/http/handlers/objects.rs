@@ -130,18 +130,41 @@ pub async fn put_blob_handler(
 ///  - Precondition: Caller must be authorized for `READ` on `namespace/key`.
 ///  - Supports: HTTP 206 Partial Content via `Range: bytes=start-end`.
 ///  - Enforces: `nosniff`, `attachment` disposition by default (or `inline` when requested via `inline=1`), ETag calculation.
+#[derive(Debug, Default, Deserialize)]
+pub struct ObjectVersionQuery {
+    pub version_id: Option<String>,
+}
+
 pub async fn get_blob_handler(
     Path((namespace, key)): Path<(String, String)>,
     RawQuery(raw_query): RawQuery,
+    Query(query): Query<ObjectVersionQuery>,
     Extension(auth): Extension<AuthContext>,
     headers: HeaderMap,
 ) -> Result<Response, AxiomError> {
     PolicyEngine::evaluate_blob(&auth, &namespace, &key, "READ")?;
 
     let engine = get_blob_engine()?;
+    let requested_version = query.version_id.clone();
+
+    // Capability tickets grant access to the current object only, not archived versions.
+    if requested_version.is_some()
+        && (auth.role.as_deref() == Some("ticket")
+            || auth.api_key_name.starts_with("ticket:"))
+    {
+        return Err(AxiomError::new(
+            "AUTH_FORBIDDEN",
+            "Capability tickets cannot access object versions",
+            StatusCode::FORBIDDEN,
+        ));
+    }
 
     // 1. Fetch metadata first to evaluate conditional caching and validators before reading body
-    let meta = engine.head(&namespace, &key).map_err(map_blob_error)?;
+    let meta = match requested_version.as_deref() {
+        Some(vid) => engine.head_version(&namespace, &key, vid),
+        None => engine.head(&namespace, &key),
+    }
+    .map_err(map_blob_error)?;
     let etag_val = format!("\"{}\"", meta.hash);
     let last_modified =
         chrono::DateTime::from_timestamp(meta.created_at, 0).map(|dt| dt.to_rfc2822());
@@ -186,15 +209,19 @@ pub async fn get_blob_handler(
         "private, no-cache, must-revalidate"
     };
 
-    // 3. RFC 9110 Range & If-Range handling
-    let parsed_range = parse_http_byte_range(
-        &headers,
-        &etag_val,
-        &meta.hash,
-        last_modified.as_deref(),
-        meta.size,
-        is_media,
-    )?;
+    // 3. RFC 9110 Range & If-Range handling (version reads return the full body)
+    let parsed_range = if requested_version.is_some() {
+        None
+    } else {
+        parse_http_byte_range(
+            &headers,
+            &etag_val,
+            &meta.hash,
+            last_modified.as_deref(),
+            meta.size,
+            is_media,
+        )?
+    };
 
     if let Some((start, end)) = parsed_range {
         let (meta, byte_range, data) = engine
@@ -278,13 +305,31 @@ pub async fn get_blob_handler(
 pub async fn head_blob_handler(
     Path((namespace, key)): Path<(String, String)>,
     RawQuery(raw_query): RawQuery,
+    Query(query): Query<ObjectVersionQuery>,
     headers: HeaderMap,
     Extension(auth): Extension<AuthContext>,
 ) -> Result<Response, AxiomError> {
     PolicyEngine::evaluate_blob(&auth, &namespace, &key, "READ")?;
 
     let engine = get_blob_engine()?;
-    let meta = engine.head(&namespace, &key).map_err(map_blob_error)?;
+
+    // Capability tickets grant access to the current object only, not archived versions.
+    if query.version_id.is_some()
+        && (auth.role.as_deref() == Some("ticket")
+            || auth.api_key_name.starts_with("ticket:"))
+    {
+        return Err(AxiomError::new(
+            "AUTH_FORBIDDEN",
+            "Capability tickets cannot access object versions",
+            StatusCode::FORBIDDEN,
+        ));
+    }
+
+    let meta = match query.version_id.as_deref() {
+        Some(vid) => engine.head_version(&namespace, &key, vid),
+        None => engine.head(&namespace, &key),
+    }
+    .map_err(map_blob_error)?;
 
     let is_ticket_auth = auth.role.as_deref() == Some("ticket")
         || auth.api_key_name.starts_with("ticket:")
@@ -348,15 +393,22 @@ pub async fn head_blob_handler(
 /// Deletes a blob from storage.
 pub async fn delete_blob_handler(
     Path((namespace, key)): Path<(String, String)>,
+    Query(query): Query<ObjectVersionQuery>,
     Extension(auth): Extension<AuthContext>,
 ) -> Result<impl IntoResponse, AxiomError> {
     PolicyEngine::evaluate_blob(&auth, &namespace, &key, "DELETE")?;
 
     let engine = get_blob_engine()?;
-    let deleted = engine
-        .delete(&namespace, &key)
-        .await
-        .map_err(map_blob_error)?;
+    let deleted = match query.version_id.as_deref() {
+        Some(vid) => engine
+            .delete_version(&namespace, &key, vid)
+            .await
+            .map_err(map_blob_error)?,
+        None => engine
+            .delete(&namespace, &key)
+            .await
+            .map_err(map_blob_error)?,
+    };
 
     if !deleted {
         return Err(AxiomError::new(
@@ -376,7 +428,86 @@ pub async fn delete_blob_handler(
 
     Ok(Json(json!({
         "success": true,
-        "data": { "deleted": true, "namespace": namespace, "key": key },
+        "data": {
+            "deleted": true,
+            "namespace": namespace,
+            "key": key,
+            "version_id": query.version_id,
+        },
+        "error": serde_json::Value::Null
+    })))
+}
+
+/// Lists all versions of an object, newest first.
+pub async fn list_versions_handler(
+    Path((namespace, key)): Path<(String, String)>,
+    Extension(auth): Extension<AuthContext>,
+) -> Result<impl IntoResponse, AxiomError> {
+    PolicyEngine::evaluate_blob(&auth, &namespace, &key, "READ")?;
+    let engine = get_blob_engine()?;
+    let versions = engine
+        .list_versions(&namespace, &key)
+        .map_err(map_blob_error)?;
+    Ok(Json(json!({
+        "success": true,
+        "data": { "namespace": namespace, "key": key, "versions": versions },
+        "error": serde_json::Value::Null
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BlobTagsPayload {
+    pub tags: std::collections::HashMap<String, String>,
+}
+
+/// Returns the tags of the current object head.
+pub async fn get_tags_handler(
+    Path((namespace, key)): Path<(String, String)>,
+    Extension(auth): Extension<AuthContext>,
+) -> Result<impl IntoResponse, AxiomError> {
+    PolicyEngine::evaluate_blob(&auth, &namespace, &key, "READ")?;
+    let engine = get_blob_engine()?;
+    let tags = engine
+        .get_tags(&namespace, &key)
+        .map_err(map_blob_error)?;
+    Ok(Json(json!({
+        "success": true,
+        "data": { "namespace": namespace, "key": key, "tags": tags },
+        "error": serde_json::Value::Null
+    })))
+}
+
+/// Replaces the tags of the current object head without creating a new version.
+pub async fn set_tags_handler(
+    Path((namespace, key)): Path<(String, String)>,
+    Extension(auth): Extension<AuthContext>,
+    Json(payload): Json<BlobTagsPayload>,
+) -> Result<impl IntoResponse, AxiomError> {
+    PolicyEngine::evaluate_blob(&auth, &namespace, &key, "WRITE")?;
+    let engine = get_blob_engine()?;
+    let meta = engine
+        .set_tags(&namespace, &key, payload.tags)
+        .map_err(map_blob_error)?;
+    Ok(Json(json!({
+        "success": true,
+        "data": meta,
+        "error": serde_json::Value::Null
+    })))
+}
+
+/// Removes all tags from the current object head.
+pub async fn delete_tags_handler(
+    Path((namespace, key)): Path<(String, String)>,
+    Extension(auth): Extension<AuthContext>,
+) -> Result<impl IntoResponse, AxiomError> {
+    PolicyEngine::evaluate_blob(&auth, &namespace, &key, "WRITE")?;
+    let engine = get_blob_engine()?;
+    let meta = engine
+        .set_tags(&namespace, &key, std::collections::HashMap::new())
+        .map_err(map_blob_error)?;
+    Ok(Json(json!({
+        "success": true,
+        "data": meta,
         "error": serde_json::Value::Null
     })))
 }

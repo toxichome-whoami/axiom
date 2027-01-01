@@ -282,7 +282,9 @@ pub async fn list_namespace_tickets_handler(
     Query(query): Query<ListTicketsQuery>,
     Extension(auth): Extension<AuthContext>,
 ) -> Result<impl IntoResponse, AxiomError> {
-    PolicyEngine::evaluate_blob(&auth, &namespace, "*", "READ")?;
+    // Ticket URLs contain bearer secrets. Only callers that can write to the namespace
+    // (or manage it) may list them; READ-only access must not reveal WRITE ticket links.
+    PolicyEngine::evaluate_blob(&auth, &namespace, "*", "WRITE")?;
 
     let key = query.key.as_deref();
     let include_expired = query.all.unwrap_or(true);

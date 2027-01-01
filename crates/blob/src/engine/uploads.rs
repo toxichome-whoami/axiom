@@ -365,6 +365,9 @@ impl BlobEngine {
             inline: is_inline,
             expires_at,
             metadata: session.metadata,
+            version_id: Some(crate::models::generate_version_id()),
+            is_delete_marker: false,
+            tags: std::collections::HashMap::new(),
         };
 
         let (_ref, _orphaned) = self

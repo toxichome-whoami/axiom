@@ -7,7 +7,7 @@
  */
 
 use crate::error::BlobError;
-use crate::models::{BlobEntry, BlobMetadata, ContentRef, NamespaceInfo, PutCondition};
+use crate::models::{BlobEntry, BlobMetadata, BlobVersionEntry, ContentRef, NamespaceInfo, PutCondition};
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -28,6 +28,8 @@ struct NamespaceRecord {
     pub total_objects: u64,
     #[serde(default)]
     pub total_bytes: u64,
+    #[serde(default)]
+    pub versioning: bool,
 }
 
 pub struct BlobIndex {
@@ -48,6 +50,8 @@ pub struct BlobIndex {
     ttl_keyspace: Keyspace,
     /// Keyspace `state`: key is e.g. `scrub_cursor` -> state bytes
     state_keyspace: Keyspace,
+    /// Keyspace `versions`: key is `{namespace}\0{key}\0{version_id}` -> JSON BlobMetadata
+    versions_keyspace: Keyspace,
 }
 
 impl BlobIndex {
@@ -71,6 +75,7 @@ impl BlobIndex {
         let gc_pending_keyspace = db.keyspace("gc_pending", KeyspaceCreateOptions::default)?;
         let ttl_keyspace = db.keyspace("ttl_index", KeyspaceCreateOptions::default)?;
         let state_keyspace = db.keyspace("state", KeyspaceCreateOptions::default)?;
+        let versions_keyspace = db.keyspace("versions", KeyspaceCreateOptions::default)?;
 
         Ok(Self {
             db,
@@ -82,6 +87,7 @@ impl BlobIndex {
             gc_pending_keyspace,
             ttl_keyspace,
             state_keyspace,
+            versions_keyspace,
         })
     }
 
@@ -123,6 +129,37 @@ impl BlobIndex {
         let ns = std::str::from_utf8(&bytes[..pos]).ok()?.to_string();
         let key = std::str::from_utf8(&bytes[pos + 1..]).ok()?.to_string();
         Some((ns, key))
+    }
+
+    /// Formats compound key for the versions keyspace: `{namespace}\0{key}\0{version_id}`.
+    fn version_key(namespace: &str, key: &str, version_id: &str) -> Vec<u8> {
+        let mut k = Vec::with_capacity(namespace.len() + key.len() + version_id.len() + 2);
+        k.extend_from_slice(namespace.as_bytes());
+        k.push(0);
+        k.extend_from_slice(key.as_bytes());
+        k.push(0);
+        k.extend_from_slice(version_id.as_bytes());
+        k
+    }
+
+    /// Parses a versions keyspace key into `(namespace, key, version_id)`.
+    fn parse_version_key(bytes: &[u8]) -> Option<(String, String, String)> {
+        let first = bytes.iter().position(|&b| b == 0)?;
+        let rest = &bytes[first + 1..];
+        let second = rest.iter().position(|&b| b == 0)?;
+        let ns = std::str::from_utf8(&bytes[..first]).ok()?.to_string();
+        let key = std::str::from_utf8(&rest[..second]).ok()?.to_string();
+        let version_id = std::str::from_utf8(&rest[second + 1..]).ok()?.to_string();
+        Some((ns, key, version_id))
+    }
+
+    fn namespace_versioning_enabled(&self, namespace: &str) -> Result<bool, BlobError> {
+        if let Some(slice) = self.namespaces_keyspace.get(namespace.as_bytes())? {
+            if let Ok(rec) = serde_json::from_slice::<NamespaceRecord>(&slice) {
+                return Ok(rec.versioning);
+            }
+        }
+        Ok(false)
     }
 }
 

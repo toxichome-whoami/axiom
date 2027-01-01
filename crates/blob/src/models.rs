@@ -27,6 +27,15 @@ pub struct BlobMetadata {
     /// Custom user-defined metadata key-value tags (e.g. S3 x-amz-meta-* / X-Axiom-Meta-*).
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub metadata: std::collections::HashMap<String, String>,
+    /// Unique version identifier for this object revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+    /// True when this record is a delete marker in a versioned namespace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_delete_marker: bool,
+    /// Mutable object tags that do not create a new version when changed.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub tags: std::collections::HashMap<String, String>,
 }
 
 /// Concrete byte boundary for HTTP 206 Partial Content slicing.
@@ -187,6 +196,20 @@ pub struct NamespaceInfo {
     /// Permitted CORS origins for browser fetch/embed (e.g. ["*"] or ["https://example.com"]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cors_origins: Vec<String>,
+    /// Whether this namespace keeps object versions on overwrite and delete.
+    #[serde(default)]
+    pub versioning: bool,
+}
+
+/// One entry in an object's version history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobVersionEntry {
+    /// Version identifier for this revision.
+    pub version_id: String,
+    /// True when this revision is the current object head.
+    pub is_current: bool,
+    #[serde(flatten)]
+    pub metadata: BlobMetadata,
 }
 
 /// Request payload for batch multi-object deletion.
@@ -204,6 +227,16 @@ pub struct DeleteObjectsResult {
 
 /// Infers the canonical MIME media type from the object key file extension.
 /// Prevents generic octet-stream falling through when serving web assets and media.
+/// Generates a new unique version identifier.
+pub fn generate_version_id() -> String {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    format!("v{}-{}", millis, &suffix[..12])
+}
+
 pub fn infer_mime_type_from_key(key: &str) -> &'static str {
     let ext = key.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {

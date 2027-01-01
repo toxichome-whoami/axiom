@@ -875,3 +875,73 @@ use super::*;
         let (v2, c2, done2) = engine.scrub_batch(2).await.unwrap();
         assert_eq!((v2, c2, done2), (1, 0, true));
     }
+
+    #[tokio::test]
+    async fn test_object_versioning_flow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = BlobEngine::new(tmp.path(), 64, 1024 * 1024, true)
+            .await
+            .unwrap();
+        let ns = "ver-ns";
+        engine.create_namespace(ns, None, false).unwrap();
+        engine
+            .update_namespace(ns, None, None, None, None, Some(true))
+            .unwrap();
+
+        let v1 = engine.put(ns, "doc.txt", None, b"first").await.unwrap();
+        let v2 = engine.put(ns, "doc.txt", None, b"second").await.unwrap();
+        assert_ne!(v1.version_id, v2.version_id);
+
+        let (_, cur) = engine.get_bytes(ns, "doc.txt").await.unwrap();
+        assert_eq!(&cur[..], b"second");
+
+        let versions = engine.list_versions(ns, "doc.txt").unwrap();
+        assert_eq!(versions.len(), 2);
+        assert!(versions[0].is_current);
+        assert_eq!(versions[0].version_id, v2.version_id.clone().unwrap());
+
+        let old_meta = engine
+            .head_version(ns, "doc.txt", v1.version_id.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(old_meta.hash, v1.hash);
+
+        // Delete current creates a delete marker and keeps old versions
+        assert!(engine.delete(ns, "doc.txt").await.unwrap());
+        assert!(engine.get(ns, "doc.txt").await.is_err());
+        let versions = engine.list_versions(ns, "doc.txt").unwrap();
+        assert!(versions.iter().any(|v| v.metadata.is_delete_marker));
+        assert!(versions
+            .iter()
+            .any(|v| v.version_id == v1.version_id.clone().unwrap()));
+
+        // Deleting the old version permanently removes it
+        assert!(engine
+            .delete_version(ns, "doc.txt", v1.version_id.as_deref().unwrap())
+            .await
+            .unwrap());
+        assert!(engine
+            .head_version(ns, "doc.txt", v1.version_id.as_deref().unwrap())
+            .is_err());
+
+        // Reconcile must not steal content refs of archived versions
+        let (repaired_refs, _repaired_ns, _unlinked) = engine.reconcile().await.unwrap();
+        assert_eq!(repaired_refs, 0);
+    }
+
+    #[tokio::test]
+    async fn test_object_tags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = BlobEngine::new(tmp.path(), 64, 1024 * 1024, true)
+            .await
+            .unwrap();
+        engine.put("tag-ns", "a.txt", None, b"data").await.unwrap();
+        let mut tags = std::collections::HashMap::new();
+        tags.insert("env".to_string(), "prod".to_string());
+        let meta = engine.set_tags("tag-ns", "a.txt", tags.clone()).unwrap();
+        assert_eq!(meta.tags.get("env").map(String::as_str), Some("prod"));
+        assert_eq!(engine.get_tags("tag-ns", "a.txt").unwrap(), tags);
+        let cleared = engine
+            .set_tags("tag-ns", "a.txt", std::collections::HashMap::new())
+            .unwrap();
+        assert!(cleared.tags.is_empty());
+    }

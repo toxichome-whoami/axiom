@@ -37,6 +37,16 @@ pub fn get_router() -> Router {
             post(batch_delete_blobs_handler),
         )
         .route("/objects/:namespace/verify/*key", post(verify_blob_handler))
+        .route(
+            "/objects/:namespace/versions/*key",
+            get(list_versions_handler),
+        )
+        .route(
+            "/objects/:namespace/tags/*key",
+            get(get_tags_handler)
+                .put(set_tags_handler)
+                .delete(delete_tags_handler),
+        )
         .route("/objects/:namespace", get(list_blobs_handler))
         .route(
             "/objects/:namespace/*key",
