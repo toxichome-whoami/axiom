@@ -7,7 +7,9 @@
  */
 
 use crate::error::BlobError;
-use crate::models::{BlobEntry, BlobMetadata, BlobVersionEntry, ContentRef, NamespaceInfo, PutCondition};
+use crate::models::{
+    BlobEntry, BlobMetadata, BlobVersionEntry, ContentRef, NamespaceInfo, PutCondition,
+};
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

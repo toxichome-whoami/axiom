@@ -668,7 +668,7 @@ export function Mcp() {
           </div>
 
           {/* Tools List */}
-          <div className="rounded-[8px] border border-[#262626] bg-[#0c0c0c] divide-y divide-[#1e1e1e] overflow-hidden">
+          <div className="rounded-[8px] border border-[#262626] bg-[#0c0c0c] divide-y divide-[#1e1e1e] overflow-y-auto">
             {filteredTools.length === 0 ? (
               <div className="p-12 text-center text-[#8c8c8c] text-[13px] font-sans">
                 No MCP tools matched your filter criteria.

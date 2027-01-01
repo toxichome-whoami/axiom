@@ -6,12 +6,12 @@
 use axum::http::StatusCode;
 use std::sync::Arc;
 
-use axiom_core::AuthContext;
-use axiom_core::AxiomError;
-use crate::DatabasePoolManager;
-use axiom_policy::PolicyEngine;
 use super::databases::get_db_config;
 use super::shared::*;
+use crate::DatabasePoolManager;
+use axiom_core::AuthContext;
+use axiom_core::AxiomError;
+use axiom_policy::PolicyEngine;
 
 pub async fn describe_table(
     axum::extract::Path((db_name, table_name)): axum::extract::Path<(String, String)>,
@@ -115,9 +115,9 @@ fn validate_data_type(raw: &str) -> Result<(), AxiomError> {
         .any(|b| dt_up == *b || dt_up.starts_with(&format!("{}(", b)));
     // Allow e.g. VARCHAR(255), DECIMAL(10,2), CHAR(1)
     let paren_ok = if dt.contains('(') {
-        dt.chars()
-            .all(|c| c.is_alphanumeric() || c == '(' || c == ')' || c == ',' || c == ' ' || c == '.')
-            && dt.ends_with(')')
+        dt.chars().all(|c| {
+            c.is_alphanumeric() || c == '(' || c == ')' || c == ',' || c == ' ' || c == '.'
+        }) && dt.ends_with(')')
             && !dt.contains(';')
     } else {
         true

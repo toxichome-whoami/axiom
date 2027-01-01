@@ -7,13 +7,13 @@ use axum::http::StatusCode;
 use serde_json::Value;
 use std::sync::Arc;
 
-use axiom_core::AuthContext;
-use axiom_core::AxiomError;
-use crate::DatabasePoolManager;
-use axiom_policy::PolicyEngine;
 use super::databases::get_db_config;
 use super::pipeline::QueryExecutionPipeline;
 use super::shared::*;
+use crate::DatabasePoolManager;
+use axiom_core::AuthContext;
+use axiom_core::AxiomError;
+use axiom_policy::PolicyEngine;
 
 pub async fn insert_rows(
     axum::extract::Path((db_name, table_name)): axum::extract::Path<(String, String)>,
@@ -215,8 +215,7 @@ pub async fn fetch_rows(
             // Omit ORDER BY to bypass Postgres/relational sorting planner overhead.
             ("".to_string(), None)
         } else if let Some(sort_col) = default_sort_col {
-            let quoted_col =
-                crate::http::filter_builder::quote_ident_dialect(&sort_col, dialect);
+            let quoted_col = crate::http::filter_builder::quote_ident_dialect(&sort_col, dialect);
             let raw_col = crate::http::filter_builder::sanitize_ident(&sort_col).into_owned();
             let order_dir = if params.order.eq_ignore_ascii_case("desc") {
                 "DESC"
@@ -429,10 +428,8 @@ pub async fn fetch_rows(
             })
     } else if params.stream == Some(true) || rows_len > 100 {
         let shared_rows = Arc::new(result.rows.take().unwrap_or_default());
-        let stream = crate::http::streaming::stream_json_array_envelope_shared(
-            shared_rows,
-            pagination_meta,
-        );
+        let stream =
+            crate::http::streaming::stream_json_array_envelope_shared(shared_rows, pagination_meta);
         let body = axum::body::Body::from_stream(stream);
         axum::response::Response::builder()
             .status(axum::http::StatusCode::OK)
@@ -607,10 +604,11 @@ pub async fn fetch_row_by_id(
     };
 
     let config = axiom_core::ConfigManager::get();
-    let has_rls_policy = auth
-        .permissions
-        .iter()
-        .any(|p| p.rls_filter.as_deref().is_some_and(|f| !f.trim().is_empty()));
+    let has_rls_policy = auth.permissions.iter().any(|p| {
+        p.rls_filter
+            .as_deref()
+            .is_some_and(|f| !f.trim().is_empty())
+    });
     let cache_enabled = config.cache.enabled && config.cache.query_cache && !has_rls_policy;
     let cache_key = if cache_enabled {
         Some(format!(
@@ -985,4 +983,3 @@ pub async fn delete_rows(
         "error": serde_json::Value::Null
     })))
 }
-

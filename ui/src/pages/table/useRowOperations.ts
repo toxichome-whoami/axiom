@@ -94,8 +94,7 @@ export function useRowOperations({
   const handleToggleAllRows = (e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
     setSelectedRowIndices((prev) => {
-      const allSelected =
-        rows.length > 0 && rows.every((_, i) => prev.has(i));
+      const allSelected = rows.length > 0 && rows.every((_, i) => prev.has(i));
       if (allSelected) return new Set();
       return new Set(rows.map((_, i) => i));
     });

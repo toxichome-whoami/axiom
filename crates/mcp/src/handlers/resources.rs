@@ -7,7 +7,10 @@ use super::*;
 
 // â”€â”€â”€ Resource Handlers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
-pub(crate) async fn handle_resources_list(id: Option<Value>, auth: &AuthContext) -> JsonRpcResponse {
+pub(crate) async fn handle_resources_list(
+    id: Option<Value>,
+    auth: &AuthContext,
+) -> JsonRpcResponse {
     let snapshot = axiom_metadata::snapshot::get_snapshot();
 
     let mut sorted_aliases: Vec<String> = snapshot.databases.keys().cloned().collect();

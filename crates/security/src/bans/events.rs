@@ -40,10 +40,7 @@ pub fn set_ban_event_sink(sink: BanEventSink) {
 
 /// Emits a ban event to the registered sink, if any.
 pub fn emit_ban_event(event: BanEvent) {
-    let sink = BAN_EVENT_SINK
-        .read()
-        .ok()
-        .and_then(|guard| guard.clone());
+    let sink = BAN_EVENT_SINK.read().ok().and_then(|guard| guard.clone());
     if let Some(sink) = sink {
         sink(event);
     }

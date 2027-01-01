@@ -186,7 +186,6 @@ pub(crate) async fn run_doctor(
     Ok(())
 }
 
-
 // ─── Server, Setup, and Health Command Handlers ────────────────────────────
 
 /// Displays setup guidance for bootstrapping the gateway and first admin.
@@ -282,4 +281,3 @@ pub(crate) async fn handle_health_command(
     })?;
     Ok(())
 }
-

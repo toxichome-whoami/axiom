@@ -7,13 +7,13 @@ use axum::http::StatusCode;
 use serde_json::Value;
 use std::sync::Arc;
 
+use super::shared::*;
+use crate::DatabasePoolManager;
 use axiom_core::config::schema::DatabaseDefConfig;
 use axiom_core::AuthContext;
 use axiom_core::AxiomError;
 use axiom_core::QueryResult;
-use crate::DatabasePoolManager;
 use axiom_policy::PolicyEngine;
-use super::shared::*;
 
 pub struct QueryExecutionPipeline;
 
@@ -72,10 +72,11 @@ impl QueryExecutionPipeline {
 
         // Row-Level Security predicates are evaluated per request. Do not serve cached
         // results for callers with an RLS policy, because a policy change must apply at once.
-        let has_rls_policy = auth
-            .permissions
-            .iter()
-            .any(|p| p.rls_filter.as_deref().is_some_and(|f| !f.trim().is_empty()));
+        let has_rls_policy = auth.permissions.iter().any(|p| {
+            p.rls_filter
+                .as_deref()
+                .is_some_and(|f| !f.trim().is_empty())
+        });
         let cache_enabled = config.cache.enabled && config.cache.query_cache && !has_rls_policy;
         let cache_ttl = config.cache.query_results_ttl as u64;
 
@@ -122,9 +123,9 @@ impl QueryExecutionPipeline {
                 if tables.is_empty() {
                     PolicyEngine::get_rls_predicate(auth, db_name, "*", op).is_some()
                 } else {
-                    tables
-                        .iter()
-                        .any(|tbl| PolicyEngine::get_rls_predicate(auth, db_name, tbl, op).is_some())
+                    tables.iter().any(|tbl| {
+                        PolicyEngine::get_rls_predicate(auth, db_name, tbl, op).is_some()
+                    })
                 }
             });
             cached_usable = !touches_rls;
@@ -352,7 +353,9 @@ impl QueryExecutionPipeline {
                     }
                     sqlparser::ast::Statement::Insert(insert) => {
                         let target = extract_table_name(&insert.table.to_string());
-                        if PolicyEngine::get_rls_predicate(auth, db_name, &target, "INSERT").is_some() {
+                        if PolicyEngine::get_rls_predicate(auth, db_name, &target, "INSERT")
+                            .is_some()
+                        {
                             return Err(AxiomError::new(
                                 "AUTH_FORBIDDEN",
                                 "Row-level security does not allow INSERT on this table",
@@ -363,7 +366,8 @@ impl QueryExecutionPipeline {
                             let mut source_tbls = Vec::new();
                             collect_tables_from_query(source, &mut source_tbls);
                             if source_tbls.iter().any(|t| {
-                                PolicyEngine::get_rls_predicate(auth, db_name, t, "SELECT").is_some()
+                                PolicyEngine::get_rls_predicate(auth, db_name, t, "SELECT")
+                                    .is_some()
                             }) {
                                 return Err(AxiomError::new(
                                     "AUTH_FORBIDDEN",
@@ -412,8 +416,7 @@ impl QueryExecutionPipeline {
                         if let Some(rls_pred) =
                             PolicyEngine::get_rls_predicate(auth, db_name, &tbl, "UPDATE")
                         {
-                            let rls_expr =
-                                parse_rls_predicate_expr(dialect_name, &tbl, &rls_pred)?;
+                            let rls_expr = parse_rls_predicate_expr(dialect_name, &tbl, &rls_pred)?;
                             merge_and_selection(&mut update.selection, rls_expr);
                             rls_rewritten = true;
                         }
@@ -478,8 +481,7 @@ impl QueryExecutionPipeline {
                         if let Some(rls_pred) =
                             PolicyEngine::get_rls_predicate(auth, db_name, &tbl, "DELETE")
                         {
-                            let rls_expr =
-                                parse_rls_predicate_expr(dialect_name, &tbl, &rls_pred)?;
+                            let rls_expr = parse_rls_predicate_expr(dialect_name, &tbl, &rls_pred)?;
                             merge_and_selection(&mut delete.selection, rls_expr);
                             rls_rewritten = true;
                         }
@@ -742,4 +744,3 @@ impl QueryExecutionPipeline {
         outcome
     }
 }
-

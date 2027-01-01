@@ -57,8 +57,7 @@ pub async fn start_daemons() {
                     register_daemon(handle);
                 }
                 if cache_needs_turso && config.cache.enabled && config.cache.query_cache {
-                    let entries =
-                        axiom_cache::TursoCache::get_all_active_query_cache().await;
+                    let entries = axiom_cache::TursoCache::get_all_active_query_cache().await;
                     let count = entries.len();
                     axiom_db::http::handlers::warm_cache_from_turso(entries).await;
                     tracing::info!(

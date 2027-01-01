@@ -4,7 +4,7 @@
 
 ### Unified REST Data API, Blob Storage, Admin Control Plane, and MCP Specification
 
-[![Version](https://img.shields.io/badge/version-0.1.31-111827.svg?style=flat-square)](https://github.com/toxichome-whoami/axiom/releases)
+[![Version](https://img.shields.io/badge/version-0.1.32-111827.svg?style=flat-square)](https://github.com/toxichome-whoami/axiom/releases)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-b7410e.svg?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-111827.svg?style=flat-square)](../LICENSE)
 [![MCP](https://img.shields.io/badge/MCP-2024--11--05-111827.svg?style=flat-square)](https://modelcontextprotocol.io)
@@ -46,12 +46,12 @@ curl http://127.0.0.1:4500/api/v1/db/databases -H "X-Axiom-Key: $AXIOM_KEY"
 
 Axiom has four planes, each with its own credential.
 
-| Plane                 | Path prefix      | Credential                               | Notes                                               |
-| --------------------- | ---------------- | ---------------------------------------- | --------------------------------------------------- |
-| **Data**              | `/api/v1/*`      | `X-Axiom-Key: <base64(name:secret)>`     | Machine-to-machine, scoped API key                  |
-| **Control**           | `/admin/v1/*`    | `Authorization: Bearer <session-token>`  | 32-character token from `POST /admin/v1/auth/login` |
-| **Cluster mesh**      | `/internal/v1/*` | `X-Axiom-Signature: <hex(HMAC-SHA256)>`  | Node-to-node only; not for application use          |
-| **Capability ticket** | blob URLs        | `?ticket_sig=<sig>&ticket_exp=<unix>` | Pre-signed, time-limited, delegated access          |
+| Plane                 | Path prefix      | Credential                              | Notes                                               |
+| --------------------- | ---------------- | --------------------------------------- | --------------------------------------------------- |
+| **Data**              | `/api/v1/*`      | `X-Axiom-Key: <base64(name:secret)>`    | Machine-to-machine, scoped API key                  |
+| **Control**           | `/admin/v1/*`    | `Authorization: Bearer <session-token>` | 32-character token from `POST /admin/v1/auth/login` |
+| **Cluster mesh**      | `/internal/v1/*` | `X-Axiom-Signature: <hex(HMAC-SHA256)>` | Node-to-node only; not for application use          |
+| **Capability ticket** | blob URLs        | `?ticket_sig=<sig>&ticket_exp=<unix>`   | Pre-signed, time-limited, delegated access          |
 
 ### Administrative PBAC
 
@@ -163,9 +163,9 @@ List endpoints use **keyset (cursor) pagination**: pass `limit` and `cursor`; re
 | POST                             | `/blobs/objects/:ns/move`                   | In-namespace atomic relocate (`src_key`, `dest_key`)                |
 | POST                             | `/blobs/objects/:ns/batch-delete`           | Delete by explicit key list or directory prefix                     |
 | POST                             | `/blobs/objects/:ns/verify/*key`            | Verify BLAKE3 integrity of the on-disk blob                         |
-| GET                              | `/blobs/objects/:ns/versions/*key`          | List object versions (`is_current`, delete markers), newest first  |
+| GET                              | `/blobs/objects/:ns/versions/*key`          | List object versions (`is_current`, delete markers), newest first   |
 | GET                              | `/blobs/objects/:ns/tags/*key`              | Read object tags                                                    |
-| PUT                              | `/blobs/objects/:ns/tags/*key`              | Replace object tags (`{ "tags": { ... } }`) without a new version  |
+| PUT                              | `/blobs/objects/:ns/tags/*key`              | Replace object tags (`{ "tags": { ... } }`) without a new version   |
 | DELETE                           | `/blobs/objects/:ns/tags/*key`              | Remove all object tags                                              |
 | PUT                              | `/blobs/objects/:ns/*key`                   | Upload object or create directory marker (auto-dedup)               |
 | GET                              | `/blobs/objects/:ns/*key`                   | Stream object (`Range`, ETag, tickets, optional `?version_id=`)     |

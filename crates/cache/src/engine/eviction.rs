@@ -68,8 +68,9 @@ pub(crate) fn evict_if_needed() {
             let to_evict = target_evictions.min(sample.len()).min(current_len);
             for (k, _) in sample.into_iter().take(to_evict) {
                 if let Some((_, entry)) = L1_CACHE.remove(&k) {
-                    let sz = (k.len() + entry.value.len() + std::mem::size_of::<super::l1::L1Entry>())
-                        as u64;
+                    let sz =
+                        (k.len() + entry.value.len() + std::mem::size_of::<super::l1::L1Entry>())
+                            as u64;
                     APPROX_MEMORY_BYTES.fetch_sub(
                         sz.min(APPROX_MEMORY_BYTES.load(Ordering::Relaxed)),
                         Ordering::Relaxed,

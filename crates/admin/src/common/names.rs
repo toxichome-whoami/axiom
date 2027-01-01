@@ -1,5 +1,5 @@
-use axum::http::StatusCode;
 use axiom_core::AxiomError;
+use axum::http::StatusCode;
 
 /// Validates that an administrative identifier (database alias, role name, or API key name)
 /// is strictly lowercase alphanumeric with underscores or hyphens (`^[a-z0-9_-]+$`).

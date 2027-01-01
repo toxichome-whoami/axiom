@@ -478,8 +478,7 @@ impl BlobEngine {
     ) -> Result<bool, BlobError> {
         validate_namespace(namespace)?;
         validate_key(key)?;
-        let (removed, _should_delete) =
-            self.index.delete_version(namespace, key, version_id)?;
+        let (removed, _should_delete) = self.index.delete_version(namespace, key, version_id)?;
         Ok(removed.is_some())
     }
 

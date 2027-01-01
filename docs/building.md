@@ -6,7 +6,7 @@
 
 **Universal Cargo Build · Zero External Shims · Sub-15MB Binary**
 
-[![Version](https://img.shields.io/badge/version-0.1.31-111827.svg?style=flat-square)](https://github.com/toxichome-whoami/axiom/releases)
+[![Version](https://img.shields.io/badge/version-0.1.32-111827.svg?style=flat-square)](https://github.com/toxichome-whoami/axiom/releases)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-b7410e.svg?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-111827.svg?style=flat-square)](../LICENSE)
 [![Platforms](https://img.shields.io/badge/platform-linux%20%C2%B7%20macos%20%C2%B7%20windows-111827.svg?style=flat-square)](https://github.com/toxichome-whoami/axiom/releases)
@@ -74,9 +74,9 @@ Axiom uses standard Cargo workspace commands:
 
 | Command                                | Purpose                                                          |
 | -------------------------------------- | ---------------------------------------------------------------- |
-| **`cargo xtask build all --release`**  | Build UI, frontend library, backend library, and launcher         |
+| **`cargo xtask build all --release`**  | Build UI, frontend library, backend library, and launcher        |
 | **`cargo xtask build all`**            | Fast unoptimized debug build in `target/debug/`                  |
-| **`cargo xtask build server`**         | Build only the launcher binary                                    |
+| **`cargo xtask build server`**         | Build only the launcher binary                                   |
 | **`cargo check --workspace`**          | Sub-second workspace type check and syntax verification          |
 | **`cargo clippy --workspace`**         | Workspace-wide linting and safety checks                         |
 | **`cargo test --workspace`**           | Run full workspace test suite (all crates and integration tests) |
@@ -123,11 +123,11 @@ strip = true           # Strips symbols, debug info, and symbol tables
 
 ### Release Artifacts
 
-| Artifact | Crate | Role |
-| -------- | ----- | ---- |
-| **`axiom` / `axiom.exe`** | `crates/server` | Launcher and CLI management utility |
-| **`axiom_backend`** | `crates/backend_dll` | Gateway runtime: REST and Admin APIs, database access, BLAKE3 blob engine, caches |
-| **`axiom_frontend`** | `crates/frontend_assets` | Embedded Web UI dashboard bundle (Vite single-page app) |
+| Artifact                  | Crate                    | Role                                                                              |
+| ------------------------- | ------------------------ | --------------------------------------------------------------------------------- |
+| **`axiom` / `axiom.exe`** | `crates/server`          | Launcher and CLI management utility                                               |
+| **`axiom_backend`**       | `crates/backend_dll`     | Gateway runtime: REST and Admin APIs, database access, BLAKE3 blob engine, caches |
+| **`axiom_frontend`**      | `crates/frontend_assets` | Embedded Web UI dashboard bundle (Vite single-page app)                           |
 
 Keep all three artifacts in the same directory. The launcher loads `axiom_backend`, and the backend loads `axiom_frontend` at runtime.
 
@@ -145,6 +145,6 @@ Axiom keeps generated build artifacts cleanly partitioned:
 | Problem                                 | Cause                                                  | Solution                                                                                  |
 | --------------------------------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
 | **`C compiler not found` during build** | System lacks a standard C/C++ compiler for native deps | Install Visual Studio Build Tools (Windows), `build-essential` (Linux), or Xcode (macOS). |
-| **Web UI returns 404 or blank page**    | Frontend library is missing or stale              | Run `cargo xtask build all` and keep `axiom_frontend` next to the binary.               |
-| **`Failed to locate axiom_backend`**    | Backend library is missing next to `axiom`        | Build with `cargo xtask build all` or set `AXIOM_BACKEND_LIB`.                          |
+| **Web UI returns 404 or blank page**    | Frontend library is missing or stale                   | Run `cargo xtask build all` and keep `axiom_frontend` next to the binary.                 |
+| **`Failed to locate axiom_backend`**    | Backend library is missing next to `axiom`             | Build with `cargo xtask build all` or set `AXIOM_BACKEND_LIB`.                            |
 | **Linker error during release build**   | Outdated Rust toolchain or missing system C runtime    | Ensure Rust is updated (`rustup update stable`).                                          |

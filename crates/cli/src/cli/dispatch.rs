@@ -82,7 +82,6 @@ pub(crate) async fn dispatch(
             commands::config::handle_config_command(command, format).await?;
             Ok(true)
         }
-
     };
 
     dispatch_result

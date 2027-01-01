@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Unified integration test suite â€” one file, one `cargo test` invocation proves the system.
  * Covers: authentication, authorization, WAF, SQL injection, AST firewall, cache isolation,
  *         brute-force protection, security headers, policy engine, filter builder, and cache engine.
@@ -18,16 +18,16 @@ use sqlparser::parser::Parser;
 use std::collections::HashMap;
 use tower::ServiceExt;
 
-use axiom_db::http::filter_builder::build_where_clause;
-use axiom_security::ban_list::BanList;
 use axiom_api::server::app::create_app;
 use axiom_cache::{CacheEngine, Durability};
 use axiom_core::AuthContext;
+use axiom_db::http::filter_builder::build_where_clause;
 use axiom_metadata::snapshot::{
     update_snapshot, ApiKeySnapshot, DatabaseSnapshot, MetadataSnapshot, PermissionSnapshot,
     RoleSnapshot,
 };
 use axiom_policy::PolicyEngine;
+use axiom_security::ban_list::BanList;
 
 // â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 //  Fixtures

@@ -377,7 +377,6 @@ impl AdminClient {
             .await
     }
 
-
     pub async fn list_blob_tickets(
         &self,
         namespace: Option<&str>,

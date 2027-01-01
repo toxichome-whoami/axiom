@@ -26,10 +26,7 @@ use axiom_core::ConfigManager;
 pub fn get_router() -> Router {
     Router::new()
         .route("/databases", get(list_databases))
-        .route(
-            "/:db_name/tables",
-            get(crate::http::handlers::list_tables),
-        )
+        .route("/:db_name/tables", get(crate::http::handlers::list_tables))
         .route("/:db_name/query", post(execute_query))
         .route(
             "/:db_name/:table_name/rows",
@@ -48,13 +45,11 @@ pub fn get_router() -> Router {
         )
         .route(
             "/:db_name/:table_name/columns",
-            get(crate::http::handlers::describe_table)
-                .post(crate::http::handlers::add_column),
+            get(crate::http::handlers::describe_table).post(crate::http::handlers::add_column),
         )
         .route(
             "/:db_name/:table_name/columns/:column_name",
-            delete(crate::http::handlers::drop_column)
-                .patch(crate::http::handlers::modify_column),
+            delete(crate::http::handlers::drop_column).patch(crate::http::handlers::modify_column),
         )
 }
 

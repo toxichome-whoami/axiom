@@ -42,7 +42,9 @@ pub async fn check_permission(auth: &AuthContext, required: &str) -> Result<(), 
         .api_key_name
         .strip_prefix("user:")
         .unwrap_or(&auth.api_key_name);
-    if let Ok(Some(calling_user)) = axiom_metadata::store::MetadataStore::get_user_by_username(actor).await {
+    if let Ok(Some(calling_user)) =
+        axiom_metadata::store::MetadataStore::get_user_by_username(actor).await
+    {
         if calling_user.is_super_admin || calling_user.permissions.has_system_permission(required) {
             return Ok(());
         }

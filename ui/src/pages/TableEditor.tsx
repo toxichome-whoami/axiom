@@ -1850,18 +1850,16 @@ export function TableEditor() {
           columns={
             editingTableTarget
               ? allDbTablesSchema[editingTableTarget]?.columns ||
-                schemaCacheRef.current[
-                  `${selectedDb}:${editingTableTarget}`
-                ]?.columns ||
+                schemaCacheRef.current[`${selectedDb}:${editingTableTarget}`]
+                  ?.columns ||
                 []
               : []
           }
           foreignKeys={
             editingTableTarget
               ? allDbTablesSchema[editingTableTarget]?.foreign_keys ||
-                schemaCacheRef.current[
-                  `${selectedDb}:${editingTableTarget}`
-                ]?.foreign_keys ||
+                schemaCacheRef.current[`${selectedDb}:${editingTableTarget}`]
+                  ?.foreign_keys ||
                 []
               : []
           }
@@ -2173,8 +2171,7 @@ export function TableEditor() {
               try {
                 await api.executeSqlQuery(selectedDb, statements[i]);
               } catch (err) {
-                const reason =
-                  err instanceof Error ? err.message : String(err);
+                const reason = err instanceof Error ? err.message : String(err);
                 throw new Error(
                   i > 0
                     ? `Failed after ${i} of ${statements.length} changes: ${reason}\n\nFailed statement:\n${statements[i]}`

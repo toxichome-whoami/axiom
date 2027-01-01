@@ -259,7 +259,9 @@ impl MetadataStore {
     }
 
     /// Encrypts any legacy plaintext database URLs already stored in SQLite.
-    pub(super) async fn migrate_plaintext_database_urls(conn: &libsql::Connection) -> Result<(), String> {
+    pub(super) async fn migrate_plaintext_database_urls(
+        conn: &libsql::Connection,
+    ) -> Result<(), String> {
         let key = super::database_crypto::get_or_create_key(conn).await?;
         let mut rows = conn
             .query("SELECT alias, url FROM databases", ())
@@ -284,7 +286,10 @@ impl MetadataStore {
             )
             .await
             .map_err(|e| format!("Failed to encrypt database URL for '{}': {}", alias, e))?;
-            tracing::info!("Encrypted legacy plaintext database URL for alias '{}'", alias);
+            tracing::info!(
+                "Encrypted legacy plaintext database URL for alias '{}'",
+                alias
+            );
         }
         Ok(())
     }

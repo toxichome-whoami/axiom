@@ -204,24 +204,22 @@ export function TableEditSlideOver({
         },
       ]);
     } else {
-      const mappedCols: EditableColumnDraft[] = cols.map(
-        (c) => {
-          const isFk = fks.some((f) => f.column === c.name);
-          return {
-            id: `col-${c.name}-${Math.random().toString(36).slice(2, 7)}`,
-            originalName: c.name,
-            name: c.name,
-            type: formatColumnType(c.type),
-            defaultValue: c.default_value ?? "NULL",
-            primaryKey: !!c.primary_key,
-            nullable: c.nullable ?? true,
-            unique: !!c.unique,
-            check: "",
-            isArray: false,
-            isForeignKey: isFk,
-          };
-        },
-      );
+      const mappedCols: EditableColumnDraft[] = cols.map((c) => {
+        const isFk = fks.some((f) => f.column === c.name);
+        return {
+          id: `col-${c.name}-${Math.random().toString(36).slice(2, 7)}`,
+          originalName: c.name,
+          name: c.name,
+          type: formatColumnType(c.type),
+          defaultValue: c.default_value ?? "NULL",
+          primaryKey: !!c.primary_key,
+          nullable: c.nullable ?? true,
+          unique: !!c.unique,
+          check: "",
+          isArray: false,
+          isForeignKey: isFk,
+        };
+      });
 
       setColDrafts(mappedCols);
     }

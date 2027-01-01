@@ -8,7 +8,9 @@
 
 use crate::{
     api_keys::{create_key, delete_key, list_keys, rotate_key, update_key},
-    auth::{get_me_handler, login_handler, logout_handler, setup_account, setup_begin, setup_complete},
+    auth::{
+        get_me_handler, login_handler, logout_handler, setup_account, setup_begin, setup_complete,
+    },
     cluster::{
         connect_cluster_peer, get_cluster_status, list_cluster_peers, ping_cluster_peer,
         remove_cluster_peer, update_cluster_moniker, update_cluster_peer,

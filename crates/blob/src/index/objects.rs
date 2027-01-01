@@ -118,8 +118,9 @@ impl BlobIndex {
                 }
                 let vid = archived.version_id.clone().unwrap_or_default();
                 let vk = Self::version_key(namespace, key, &vid);
-                let vjson = serde_json::to_vec(&archived)
-                    .map_err(|e| BlobError::Engine(format!("Failed to serialize version: {}", e)))?;
+                let vjson = serde_json::to_vec(&archived).map_err(|e| {
+                    BlobError::Engine(format!("Failed to serialize version: {}", e))
+                })?;
                 batch.insert(&self.versions_keyspace, &vk, vjson);
             } else if old_meta.hash != new_meta.hash {
                 let should_delete = match self.decrement_refcount_in_batch(
@@ -205,8 +206,9 @@ impl BlobIndex {
                     archived.version_id = Some(crate::models::generate_version_id());
                 }
                 let vid = archived.version_id.clone().unwrap_or_default();
-                let vjson = serde_json::to_vec(&archived)
-                    .map_err(|e| BlobError::Engine(format!("Failed to serialize version: {}", e)))?;
+                let vjson = serde_json::to_vec(&archived).map_err(|e| {
+                    BlobError::Engine(format!("Failed to serialize version: {}", e))
+                })?;
                 batch.insert(
                     &self.versions_keyspace,
                     Self::version_key(namespace, key, &vid),
@@ -368,12 +370,9 @@ impl BlobIndex {
                     batch.remove(&self.ttl_keyspace, Self::ttl_key(exp, namespace, key));
                 }
                 let should_delete = if !cur.hash.is_empty() {
-                    let del = match self.decrement_refcount_in_batch(
-                        &mut batch,
-                        &cur.hash,
-                        cur.inline,
-                        now,
-                    )? {
+                    let del = match self
+                        .decrement_refcount_in_batch(&mut batch, &cur.hash, cur.inline, now)?
+                    {
                         Some(r) => r.refcount == 0,
                         None => true,
                     };
@@ -411,21 +410,20 @@ impl BlobIndex {
                     }
                 }
                 candidates.sort_by(|a, b| {
-                    b.created_at
-                        .cmp(&a.created_at)
-                        .then_with(|| {
-                            b.version_id
-                                .as_deref()
-                                .unwrap_or("")
-                                .cmp(a.version_id.as_deref().unwrap_or(""))
-                        })
+                    b.created_at.cmp(&a.created_at).then_with(|| {
+                        b.version_id
+                            .as_deref()
+                            .unwrap_or("")
+                            .cmp(a.version_id.as_deref().unwrap_or(""))
+                    })
                 });
                 if let Some(promoted) = candidates.into_iter().next() {
                     let pvid = promoted.version_id.clone().unwrap_or_default();
                     let vk = Self::version_key(namespace, key, &pvid);
                     batch.remove(&self.versions_keyspace, &vk);
-                    let pjson = serde_json::to_vec(&promoted)
-                        .map_err(|e| BlobError::Engine(format!("Failed to serialize version: {}", e)))?;
+                    let pjson = serde_json::to_vec(&promoted).map_err(|e| {
+                        BlobError::Engine(format!("Failed to serialize version: {}", e))
+                    })?;
                     batch.insert(&self.meta_keyspace, &mk, pjson);
                     if let Some(exp) = promoted.expires_at {
                         batch.insert(&self.ttl_keyspace, Self::ttl_key(exp, namespace, key), b"");
@@ -485,18 +483,21 @@ impl BlobIndex {
             if let Ok(meta) = serde_json::from_slice::<BlobMetadata>(&raw_val) {
                 records.push((raw_key.to_vec(), meta));
             } else {
-                records.push((raw_key.to_vec(), BlobMetadata {
-                    hash: String::new(),
-                    size: 0,
-                    content_type: String::new(),
-                    created_at: 0,
-                    inline: true,
-                    expires_at: None,
-                    metadata: std::collections::HashMap::new(),
-                    version_id: None,
-                    is_delete_marker: true,
-                    tags: std::collections::HashMap::new(),
-                }));
+                records.push((
+                    raw_key.to_vec(),
+                    BlobMetadata {
+                        hash: String::new(),
+                        size: 0,
+                        content_type: String::new(),
+                        created_at: 0,
+                        inline: true,
+                        expires_at: None,
+                        metadata: std::collections::HashMap::new(),
+                        version_id: None,
+                        is_delete_marker: true,
+                        tags: std::collections::HashMap::new(),
+                    },
+                ));
             }
         }
         let count = records.len() as u64;

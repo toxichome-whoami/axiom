@@ -7,8 +7,8 @@
  */
 
 pub mod events;
-pub mod handshake;
 pub mod handlers;
+pub mod handshake;
 pub mod peers;
 pub mod router;
 pub mod signing;
@@ -26,9 +26,7 @@ pub fn register_ban_event_bridge() {
             reason,
             ttl_secs,
         } => ClusterBroadcaster::broadcast_ban_ip(&ip, &reason, ttl_secs),
-        axiom_security::BanEvent::UnbanIp { ip } => {
-            ClusterBroadcaster::broadcast_unban_ip(&ip)
-        }
+        axiom_security::BanEvent::UnbanIp { ip } => ClusterBroadcaster::broadcast_unban_ip(&ip),
         axiom_security::BanEvent::BanKey {
             key_name,
             reason,

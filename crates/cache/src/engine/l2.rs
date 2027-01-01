@@ -55,7 +55,8 @@ pub(crate) async fn init_l2(l2_url: &str, l2_token: &str) -> Result<(), String> 
 /// Returns `(value, expires_at, durability)`.
 pub(crate) async fn get_l2(key: &str, now: u64) -> Option<(Bytes, u64, Durability)> {
     let conn = L2_CONN.get()?;
-    let query = "SELECT value, expires_at, durability FROM cache_aof WHERE key = ?1 AND expires_at > ?2";
+    let query =
+        "SELECT value, expires_at, durability FROM cache_aof WHERE key = ?1 AND expires_at > ?2";
     if let Ok(mut rows) = conn.query(query, libsql::params![key, now as i64]).await {
         if let Ok(Some(row)) = rows.next().await {
             if let Ok(blob) = row.get::<Vec<u8>>(0) {

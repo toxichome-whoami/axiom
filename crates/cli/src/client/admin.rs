@@ -199,7 +199,6 @@ impl AdminClient {
             .await
     }
 
-
     /// Triggers an immediate reload of the dynamic metadata store and ArcSwap snapshot.
     pub async fn reload_metadata(&self) -> Result<Value, String> {
         self.request(reqwest::Method::POST, "/admin/v1/reload", None)
@@ -239,7 +238,6 @@ impl AdminClient {
         )
         .await
     }
-
 
     // ─── Authentication & Setup Wizard API ─────────────────────────────────
 

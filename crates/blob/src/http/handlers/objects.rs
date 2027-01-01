@@ -149,8 +149,7 @@ pub async fn get_blob_handler(
 
     // Capability tickets grant access to the current object only, not archived versions.
     if requested_version.is_some()
-        && (auth.role.as_deref() == Some("ticket")
-            || auth.api_key_name.starts_with("ticket:"))
+        && (auth.role.as_deref() == Some("ticket") || auth.api_key_name.starts_with("ticket:"))
     {
         return Err(AxiomError::new(
             "AUTH_FORBIDDEN",
@@ -315,8 +314,7 @@ pub async fn head_blob_handler(
 
     // Capability tickets grant access to the current object only, not archived versions.
     if query.version_id.is_some()
-        && (auth.role.as_deref() == Some("ticket")
-            || auth.api_key_name.starts_with("ticket:"))
+        && (auth.role.as_deref() == Some("ticket") || auth.api_key_name.starts_with("ticket:"))
     {
         return Err(AxiomError::new(
             "AUTH_FORBIDDEN",
@@ -467,9 +465,7 @@ pub async fn get_tags_handler(
 ) -> Result<impl IntoResponse, AxiomError> {
     PolicyEngine::evaluate_blob(&auth, &namespace, &key, "READ")?;
     let engine = get_blob_engine()?;
-    let tags = engine
-        .get_tags(&namespace, &key)
-        .map_err(map_blob_error)?;
+    let tags = engine.get_tags(&namespace, &key).map_err(map_blob_error)?;
     Ok(Json(json!({
         "success": true,
         "data": { "namespace": namespace, "key": key, "tags": tags },

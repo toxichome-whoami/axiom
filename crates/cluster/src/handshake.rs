@@ -5,11 +5,7 @@
  * Invariants: Shared cluster secret verified in constant time; peer is registered symmetrically.
  */
 
-use axum::{
-    extract::Json,
-    http::StatusCode,
-    response::IntoResponse,
-};
+use axum::{extract::Json, http::StatusCode, response::IntoResponse};
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 

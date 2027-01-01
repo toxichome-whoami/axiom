@@ -6,10 +6,10 @@
 use axum::http::StatusCode;
 use serde_json::Value;
 
+use crate::DatabasePoolManager;
 use axiom_core::config::schema::DatabaseDefConfig;
 use axiom_core::AuthContext;
 use axiom_core::AxiomError;
-use crate::DatabasePoolManager;
 use axiom_policy::PolicyEngine;
 
 pub async fn get_db_config(
@@ -113,4 +113,3 @@ pub async fn list_tables(
         }
     }
 }
-

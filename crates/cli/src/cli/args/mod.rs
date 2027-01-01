@@ -179,7 +179,6 @@ pub enum Commands {
         #[command(subcommand)]
         command: ConfigCommands,
     },
-
 }
 
 #[cfg(test)]

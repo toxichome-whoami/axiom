@@ -25,11 +25,7 @@ import {
   Plus,
 } from "lucide-react";
 import { StorageItem } from "./types";
-import {
-  BlobVersionEntry,
-  NamespaceInfo,
-  NamespaceUsage,
-} from "../../types";
+import { BlobVersionEntry, NamespaceInfo, NamespaceUsage } from "../../types";
 import { api } from "../../api/client";
 import { getFileIcon } from "./fileIcon";
 import { formatBytes } from "./format";
@@ -120,7 +116,9 @@ export function StorageDetailsPanel({
       })
       .catch((err: unknown) => {
         if (!cancelled)
-          setTagsError(err instanceof Error ? err.message : "Failed to load tags");
+          setTagsError(
+            err instanceof Error ? err.message : "Failed to load tags",
+          );
       })
       .finally(() => {
         if (!cancelled) setTagsLoading(false);
@@ -693,7 +691,9 @@ export function StorageDetailsPanel({
                             <button
                               type="button"
                               disabled={busyVersionId === ver.version_id}
-                              onClick={() => handleDeleteVersion(ver.version_id)}
+                              onClick={() =>
+                                handleDeleteVersion(ver.version_id)
+                              }
                               title="Delete this version"
                               className="h-7 w-7 rounded-[6px] bg-[#1a1213] hover:bg-[#281417] border border-[#3e1a1e] hover:border-[#5c2229] text-[#f87171] hover:text-white flex items-center justify-center cursor-pointer disabled:opacity-40"
                             >

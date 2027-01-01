@@ -698,11 +698,7 @@ export const api = {
         .map(encodeURIComponent)
         .join("/")}`,
     ),
-  setBlobTags: (
-    namespace: string,
-    key: string,
-    tags: Record<string, string>,
-  ) =>
+  setBlobTags: (namespace: string, key: string, tags: Record<string, string>) =>
     request<BlobMetadata>(
       `/api/v1/blobs/objects/${encodeURIComponent(namespace)}/tags/${key
         .split("/")
@@ -1053,11 +1049,7 @@ export const api = {
     const sanitizedKey = key.split("/").map(encodeURIComponent).join("/");
     return `/api/v1/blobs/objects/${encodeURIComponent(namespace)}/${sanitizedKey}`;
   },
-  downloadBlob: async (
-    namespace: string,
-    key: string,
-    versionId?: string,
-  ) => {
+  downloadBlob: async (namespace: string, key: string, versionId?: string) => {
     const token = getSessionToken();
     const sanitizedKey = key.split("/").map(encodeURIComponent).join("/");
     const suffix = versionId

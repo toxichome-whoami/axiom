@@ -31,20 +31,23 @@ pub(super) static IN_FLIGHT_QUERIES: once_cell::sync::Lazy<InFlightQueriesMap> =
     once_cell::sync::Lazy::new(dashmap::DashMap::new);
 
 // Fast heuristic regex to skip cache key allocation on obvious mutation statements.
-pub(super) static MUTATION_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-    regex::Regex::new(
+pub(super) static MUTATION_RE: once_cell::sync::Lazy<regex::Regex> =
+    once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(
         r"(?i)\b(INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|TRUNCATE|REPLACE|GRANT|REVOKE|PRAGMA)\b",
     )
     .unwrap()
-});
+    });
 
-pub(super) static PRAGMA_ON_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-    regex::Regex::new(r"(?i)\bPRAGMA\s+([a-zA-Z0-9_]+)\s*=\s*(ON|YES)\b").unwrap()
-});
+pub(super) static PRAGMA_ON_RE: once_cell::sync::Lazy<regex::Regex> =
+    once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"(?i)\bPRAGMA\s+([a-zA-Z0-9_]+)\s*=\s*(ON|YES)\b").unwrap()
+    });
 
-pub(super) static PRAGMA_OFF_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-    regex::Regex::new(r"(?i)\bPRAGMA\s+([a-zA-Z0-9_]+)\s*=\s*(OFF|NO)\b").unwrap()
-});
+pub(super) static PRAGMA_OFF_RE: once_cell::sync::Lazy<regex::Regex> =
+    once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"(?i)\bPRAGMA\s+([a-zA-Z0-9_]+)\s*=\s*(OFF|NO)\b").unwrap()
+    });
 
 /// Normalizes SQLite PRAGMA statements with keyword values (e.g. `PRAGMA foreign_keys = OFF` / `ON`)
 /// into standard numeric pragma assignments (`PRAGMA foreign_keys = 0` / `1`).
@@ -77,8 +80,9 @@ type CachedSchemaEntry = (Arc<Vec<axiom_core::ColumnInfo>>, i64);
 
 /// In-memory schema catalog caching table column definitions: "{db_name}:{table_name}" -> (Arc<Vec<ColumnInfo>>, expires_at_unix)
 /// Eliminates redundant database-level information_schema roundtrips and zero-copy schema reuse on CRUD hot-paths.
-pub(super) static SCHEMA_CATALOG: once_cell::sync::Lazy<dashmap::DashMap<String, CachedSchemaEntry>> =
-    once_cell::sync::Lazy::new(dashmap::DashMap::new);
+pub(super) static SCHEMA_CATALOG: once_cell::sync::Lazy<
+    dashmap::DashMap<String, CachedSchemaEntry>,
+> = once_cell::sync::Lazy::new(dashmap::DashMap::new);
 
 pub(super) const SCHEMA_CACHE_TTL_SECS: i64 = 300; // 5-minute in-memory schema TTL
 
@@ -162,8 +166,6 @@ pub async fn warm_cache_from_turso(entries: Vec<(String, bytes::Bytes, i64)>) {
     }
 }
 
-
-
 pub(super) fn extract_table_name(raw: &str) -> String {
     let clean = raw
         .trim()
@@ -198,8 +200,10 @@ pub(super) fn count_sql_keyword(sql: &str, keyword: &str) -> usize {
     while let Some(pos) = upper[start..].find(&needle) {
         let idx = start + pos;
         let end = idx + needle.len();
-        let before_ok = idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
-        let after_ok = end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        let before_ok =
+            idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        let after_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
         if before_ok && after_ok {
             count += 1;
         }
@@ -208,7 +212,10 @@ pub(super) fn count_sql_keyword(sql: &str, keyword: &str) -> usize {
     count
 }
 
-pub(super) fn collect_tables_from_factor(factor: &sqlparser::ast::TableFactor, tables: &mut Vec<String>) {
+pub(super) fn collect_tables_from_factor(
+    factor: &sqlparser::ast::TableFactor,
+    tables: &mut Vec<String>,
+) {
     match factor {
         sqlparser::ast::TableFactor::Table { name, .. } => {
             tables.push(extract_table_name(&name.to_string()));
@@ -291,7 +298,10 @@ pub(super) fn collect_tables_from_expr(expr: &sqlparser::ast::Expr, tables: &mut
     }
 }
 
-pub(super) fn collect_tables_from_set_expr(expr: &sqlparser::ast::SetExpr, tables: &mut Vec<String>) {
+pub(super) fn collect_tables_from_set_expr(
+    expr: &sqlparser::ast::SetExpr,
+    tables: &mut Vec<String>,
+) {
     match expr {
         sqlparser::ast::SetExpr::Select(select) => {
             for twj in &select.from {
@@ -994,7 +1004,10 @@ mod tests {
 
     #[test]
     fn test_rls_keyword_and_alias_helpers() {
-        assert_eq!(super::count_sql_keyword("SELECT * FROM orders", "SELECT"), 1);
+        assert_eq!(
+            super::count_sql_keyword("SELECT * FROM orders", "SELECT"),
+            1
+        );
         assert_eq!(
             super::count_sql_keyword("SELECT * FROM (SELECT id FROM orders) x", "SELECT"),
             2

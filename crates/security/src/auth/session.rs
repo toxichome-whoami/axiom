@@ -36,11 +36,10 @@ pub(crate) async fn resolve_session_context(session_id: &str) -> Option<AuthCont
         }
     }
 
-    let username =
-        match axiom_metadata::store::MetadataStore::validate_session(session_id).await {
-            Ok(Some(username)) => username,
-            _ => return None,
-        };
+    let username = match axiom_metadata::store::MetadataStore::validate_session(session_id).await {
+        Ok(Some(username)) => username,
+        _ => return None,
+    };
 
     let mut is_super = false;
     let mut permissions = Vec::new();

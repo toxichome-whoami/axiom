@@ -110,14 +110,14 @@ pub(crate) async fn exec_describe_table(
         .await
         .ok_or_else(|| format!("Database service '{}' not found", db))?;
 
-    let columns =
-        match axiom_db::http::handlers::get_cached_table_columns(&engine, db, table).await {
-            Some(cols) => cols.as_ref().clone(),
-            None => engine
-                .describe_table(table)
-                .await
-                .map_err(|e| format!("Failed to describe table: {}", e))?,
-        };
+    let columns = match axiom_db::http::handlers::get_cached_table_columns(&engine, db, table).await
+    {
+        Some(cols) => cols.as_ref().clone(),
+        None => engine
+            .describe_table(table)
+            .await
+            .map_err(|e| format!("Failed to describe table: {}", e))?,
+    };
     let foreign_keys = engine.get_foreign_keys(table).await.unwrap_or_default();
 
     Ok(json!({
