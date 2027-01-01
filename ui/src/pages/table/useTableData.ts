@@ -615,6 +615,10 @@ export function useTableData({
     ],
   );
 
+  // Table list key. A refresh that returns the same table names must not
+  // reload the grid or reset the editor state.
+  const tablesKey = tables.map((t) => t.name).join("\u0000");
+
   // Full reload when active table/db/view changes
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => {
@@ -632,7 +636,7 @@ export function useTableData({
       setCurrentPage(1);
       loadTableData({ targetPage: 1, reloadSchema: false });
     }
-  }, [selectedDb, selectedTable, viewMode, loadedDb, tables]);
+  }, [selectedDb, selectedTable, viewMode, loadedDb, tablesKey]);
 
   // Row-only reload when filter/sort/pageSize changes
   // eslint-disable-next-line react-hooks/exhaustive-deps

@@ -325,7 +325,7 @@ export function DataTable<T>({
         </div>
       )}
 
-      <div className="overflow-x-auto w-full touch-scroll scrollbar-thin">
+      <div className="overflow-auto w-full touch-scroll scrollbar-thin flex-1 min-h-0">
         <table
           role="table"
           aria-label={ariaLabel}
@@ -567,7 +567,7 @@ export function DataTable<T>({
 
       {/* Pagination Footer */}
       {pagination && (
-        <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 px-3 sm:px-4 py-2.5 border-t border-[#222222] bg-[#0e0e0e] rounded-b-lg">
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 px-3 sm:px-4 py-2.5 border-t border-[#222222] bg-[#0e0e0e] rounded-b-lg shrink-0">
           <div className="flex items-center justify-between sm:justify-start gap-3">
             <span className="text-[12px] text-[#8c8c8c] font-normal select-none">
               Showing{" "}

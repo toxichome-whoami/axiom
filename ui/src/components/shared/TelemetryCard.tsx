@@ -393,21 +393,21 @@ export const TelemetryCard: React.FC<TelemetryCardProps> = ({
                 }`}
                 style={{ left: `${hoverData.pct * 100}%`, top: "16px" }}
               >
-                <div className="bg-[#121212] rounded-lg shadow-2xl shadow-black/80 border border-[#2a2a2a] p-2.5 min-w-[145px] max-w-xs font-sans">
+                <div className="bg-[#121212] rounded-lg shadow-2xl shadow-black/80 border border-[#2a2a2a] p-2.5 min-w-[145px] max-w-[260px] font-sans">
                   <div className="text-[11px] font-normal text-white mb-1 tabular-nums font-sans">
                     {hoverData.time}
                   </div>
-                  <div className="flex items-center justify-between gap-3 py-0.5">
+                  <div className="flex flex-col gap-1 py-0.5">
                     <div className="flex items-center gap-2 min-w-0">
                       <span
                         className="w-2.5 h-2.5 rounded-full shrink-0"
                         style={{ backgroundColor: strokeColor }}
                       />
-                      <span className="text-[12px] font-normal text-[#d4d4d8] truncate font-sans">
+                      <span className="text-[12px] font-normal text-[#d4d4d8] break-words font-sans">
                         {tooltipMetricName || title}
                       </span>
                     </div>
-                    <span className="text-[12px] font-normal text-white shrink-0 tabular-nums font-sans">
+                    <span className="text-[12px] font-normal text-white tabular-nums font-sans break-words">
                       {hoverData.value}
                     </span>
                   </div>

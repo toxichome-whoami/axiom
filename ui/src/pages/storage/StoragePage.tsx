@@ -577,6 +577,9 @@ export function StoragePage() {
 
   // Race condition guard for concurrent data loads
   const fetchGenRef = useRef(0);
+  const loadDataRef = useRef<((targetNs?: string) => Promise<void>) | null>(
+    null,
+  );
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const dragCounterRef = useRef(0);
@@ -687,17 +690,11 @@ export function StoragePage() {
         currentPrefixRef.current = urlPrefix;
 
         if (urlNs && urlNs !== activeNsRef.current) {
+          activeNsRef.current = urlNs;
           setActiveNamespace(urlNs);
-          api
-            .listBlobs(urlNs, undefined, undefined, 100)
-            .then((res) => {
-              setBlobs(res.items || []);
-              setNextCursor(res.next_cursor || null);
-            })
-            .catch(() => {
-              setBlobs([]);
-              setNextCursor(null);
-            });
+          setNamespaceUsage(null);
+          setActiveTickets([]);
+          loadDataRef.current?.(urlNs);
         }
         setCurrentPrefix(urlPrefix);
         setSelectedItem(null);
@@ -841,40 +838,41 @@ export function StoragePage() {
   );
 
   useEffect(() => {
+    loadDataRef.current = loadData;
+  }, [loadData]);
+
+  useEffect(() => {
     loadData();
   }, [loadData]);
 
   // Handle active namespace switch
   const handleNamespaceChange = async (ns: string) => {
+    activeNsRef.current = ns;
     setActiveNamespace(ns);
     setCurrentPrefix("");
+    setSearchQuery("");
     setSelectedItem(null);
+    setSelectedKeys(new Set());
+    lastFocusedKeyRef.current = null;
+    setNamespaceUsage(null);
+    setActiveTickets([]);
+    setVerifyMap({});
     syncLocation(ns, "", true);
     setIsLoading(true);
+    setIsLoadingMore(false);
     setNextCursor(null);
-    try {
-      const res = await api.listBlobs(ns, undefined, undefined, 100);
-      setBlobs(res.items || []);
-      setNextCursor(res.next_cursor || null);
-    } catch {
-      setBlobs([]);
-      setNextCursor(null);
-    } finally {
-      setIsLoading(false);
-    }
+    await loadData(ns);
   };
 
   // Cursor-paginated lazy loader: appends next batch of blobs when scrolling near bottom
   const handleLoadMore = useCallback(async () => {
     if (!nextCursor || isLoadingMore || isLoading || !activeNamespace) return;
+    const ns = activeNamespace;
+    const gen = fetchGenRef.current;
     setIsLoadingMore(true);
     try {
-      const res = await api.listBlobs(
-        activeNamespace,
-        undefined,
-        nextCursor,
-        100,
-      );
+      const res = await api.listBlobs(ns, undefined, nextCursor, 100);
+      if (gen !== fetchGenRef.current || activeNsRef.current !== ns) return;
       const newItems = res.items || [];
       if (newItems.length > 0) {
         setBlobs((prev) => {
@@ -887,7 +885,9 @@ export function StoragePage() {
     } catch (err: unknown) {
       console.error("Failed to load next page of blobs:", err);
     } finally {
-      setIsLoadingMore(false);
+      if (gen === fetchGenRef.current) {
+        setIsLoadingMore(false);
+      }
     }
   }, [nextCursor, isLoadingMore, isLoading, activeNamespace]);
 
@@ -897,12 +897,15 @@ export function StoragePage() {
 
   // Load active capability tickets for the namespace
   const loadActiveTickets = useCallback(async () => {
+    const ns = activeNamespace;
+    const gen = fetchGenRef.current;
     if (!activeNamespace || currentNsInfo?.is_public) {
       setActiveTickets([]);
       return;
     }
     try {
-      const resp = await api.listBlobTickets(activeNamespace, undefined, true);
+      const resp = await api.listBlobTickets(ns, undefined, true);
+      if (gen !== fetchGenRef.current || activeNsRef.current !== ns) return;
       const all: BlobTicket[] = Array.isArray(resp)
         ? resp
         : (resp as any)?.items || (resp as any)?.tickets || [];
@@ -912,7 +915,9 @@ export function StoragePage() {
       );
       setActiveTickets(active);
     } catch {
-      setActiveTickets([]);
+      if (gen === fetchGenRef.current && activeNsRef.current === ns) {
+        setActiveTickets([]);
+      }
     }
   }, [activeNamespace, currentNsInfo?.is_public]);
 
@@ -1442,10 +1447,14 @@ export function StoragePage() {
       };
     });
 
-    // Detect file collisions against existing items in current folder
-    const existingKeyMap = new Map<string, StorageItem>();
-    for (const it of fileItems) {
-      existingKeyMap.set(it.fullKey, it);
+    // Detect file collisions against all existing objects (not only filtered/visible ones)
+    const existingKeyMap = new Map<
+      string,
+      { size: number; created_at: number }
+    >();
+    for (const b of blobs) {
+      if (b.key.endsWith("/.axiom_dir") || b.key === ".axiom_dir") continue;
+      existingKeyMap.set(b.key, b);
     }
 
     const detectedConflicts: ConflictingFile[] = [];

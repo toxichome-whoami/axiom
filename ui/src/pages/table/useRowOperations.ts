@@ -4,7 +4,7 @@
  * Key deps: react, ../../api/client, ../../types
  */
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../../api/client";
 import { ColumnInfoApi } from "../../types";
 import { showAlertDialog } from "../../components/ui/AlertDialog";
@@ -45,6 +45,21 @@ export function useRowOperations({
   const [isSavingRow, setIsSavingRow] = useState(false);
   const [isInsertModeInPanel, setIsInsertModeInPanel] = useState(false);
 
+  // Row selection uses row indexes. Clear it when the visible row set changes
+  // (page, sort, filter, table switch) so old indexes do not select new rows.
+  const rowIdentityKey = (() => {
+    const pkCol = columns.find((c) => c.primary_key);
+    if (pkCol) {
+      return rows.map((r) => String(r[pkCol.name])).join("\u0000");
+    }
+    return rows.map((r) => JSON.stringify(r)).join("\u0000");
+  })();
+
+  useEffect(() => {
+    setSelectedRowIndices(new Set());
+    setSelectedRowIndex(null);
+  }, [rowIdentityKey, selectedDb, selectedTable]);
+
   // Delete Row State
   const [deleteRowTarget, setDeleteRowTarget] = useState<Record<
     string,
@@ -78,11 +93,12 @@ export function useRowOperations({
 
   const handleToggleAllRows = (e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
-    if (selectedRowIndices.size === rows.length && rows.length > 0) {
-      setSelectedRowIndices(new Set());
-    } else {
-      setSelectedRowIndices(new Set(rows.map((_, i) => i)));
-    }
+    setSelectedRowIndices((prev) => {
+      const allSelected =
+        rows.length > 0 && rows.every((_, i) => prev.has(i));
+      if (allSelected) return new Set();
+      return new Set(rows.map((_, i) => i));
+    });
   };
 
   function coerceColumnValue(val: unknown, colType: string): unknown {

@@ -205,6 +205,15 @@ export function AuditLog() {
     loadAuditRecords(page, pageSize, debouncedSearch);
   }, [page, pageSize, debouncedSearch]);
 
+  // Persist selected rows-per-page value
+  useEffect(() => {
+    try {
+      localStorage.setItem("axiom_audit_page_size", String(pageSize));
+    } catch {
+      // Ignore localStorage errors
+    }
+  }, [pageSize]);
+
   // Reset pagination on search query or filter changes
   useEffect(() => {
     setPage(1);
@@ -855,6 +864,7 @@ export function AuditLog() {
         data={filteredRecords}
         keyExtractor={(item) => String(item.id)}
         isLoading={isLoading}
+        className="max-h-[calc(100vh-280px)] min-h-[320px]"
         ariaLabel="Control Plane Audit Trail"
         emptyMessage="No audit log records found matching your filters."
         onRowClick={(row) => setSelectedRecord(row)}
@@ -869,11 +879,6 @@ export function AuditLog() {
           onPageSizeChange: (newSize) => {
             setPageSize(newSize);
             setPage(1);
-            try {
-              localStorage.setItem("axiom_audit_page_size", String(newSize));
-            } catch {
-              // Ignore
-            }
           },
           pageSizeOptions: [10, 25, 50, 100],
         }}

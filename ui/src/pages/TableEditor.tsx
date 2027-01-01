@@ -906,31 +906,29 @@ export function TableEditor() {
         onEditTable={
           canDdl
             ? async (tableName) => {
+                if (!selectedDb) return;
+                const dbTableKey = `${selectedDb}:${tableName}`;
+                if (!schemaCacheRef.current[dbTableKey]) {
+                  try {
+                    const schema = await api.getTableSchema(
+                      selectedDb,
+                      tableName,
+                    );
+                    const entry = {
+                      columns: schema.columns || [],
+                      foreign_keys: schema.foreign_keys || [],
+                    };
+                    schemaCacheRef.current[dbTableKey] = entry;
+                    setAllDbTablesSchema((prev) => ({
+                      ...prev,
+                      [tableName]: entry,
+                    }));
+                  } catch (e) {
+                    console.error(e);
+                  }
+                }
                 if (tableName !== selectedTable) {
                   setSelectedTable(tableName);
-                  const dbTableKey = `${selectedDb}:${tableName}`;
-                  if (
-                    !schemaCacheRef.current[dbTableKey] &&
-                    !allDbTablesSchema[tableName]
-                  ) {
-                    try {
-                      const schema = await api.getTableSchema(
-                        selectedDb,
-                        tableName,
-                      );
-                      const entry = {
-                        columns: schema.columns,
-                        foreign_keys: schema.foreign_keys,
-                      };
-                      schemaCacheRef.current[dbTableKey] = entry;
-                      setAllDbTablesSchema((prev) => ({
-                        ...prev,
-                        [tableName]: entry,
-                      }));
-                    } catch (e) {
-                      console.error(e);
-                    }
-                  }
                 }
                 setEditingTableTarget(tableName);
                 setIsTableEditOpen(true);
@@ -1232,7 +1230,28 @@ export function TableEditor() {
             setTransform={setSchemaTransform}
             autoLayoutTrigger={schemaAutoLayoutTrigger}
             resetViewTrigger={schemaResetViewTrigger}
-            onEditTable={(tableName) => {
+            onEditTable={async (tableName) => {
+              if (!selectedDb) return;
+              const dbTableKey = `${selectedDb}:${tableName}`;
+              if (!schemaCacheRef.current[dbTableKey]) {
+                try {
+                  const schema = await api.getTableSchema(
+                    selectedDb,
+                    tableName,
+                  );
+                  const entry = {
+                    columns: schema.columns || [],
+                    foreign_keys: schema.foreign_keys || [],
+                  };
+                  schemaCacheRef.current[dbTableKey] = entry;
+                  setAllDbTablesSchema((prev) => ({
+                    ...prev,
+                    [tableName]: entry,
+                  }));
+                } catch (e) {
+                  console.error(e);
+                }
+              }
               setEditingTableTarget(tableName);
               setSelectedTable(tableName);
               setIsTableEditOpen(true);
@@ -1831,15 +1850,19 @@ export function TableEditor() {
           columns={
             editingTableTarget
               ? allDbTablesSchema[editingTableTarget]?.columns ||
-                schemaCacheRef.current[editingTableTarget]?.columns ||
-                columns
+                schemaCacheRef.current[
+                  `${selectedDb}:${editingTableTarget}`
+                ]?.columns ||
+                []
               : []
           }
           foreignKeys={
             editingTableTarget
               ? allDbTablesSchema[editingTableTarget]?.foreign_keys ||
-                schemaCacheRef.current[editingTableTarget]?.foreign_keys ||
-                foreignKeys
+                schemaCacheRef.current[
+                  `${selectedDb}:${editingTableTarget}`
+                ]?.foreign_keys ||
+                []
               : []
           }
           onRequestDeleteTable={(tbl) => setDeleteTableTarget(tbl)}
@@ -1957,9 +1980,9 @@ export function TableEditor() {
               }
 
               await api.executeSqlQuery(selectedDb, createSql);
+              delete schemaCacheRef.current[`${selectedDb}:${newName}`];
               await fetchTables(selectedDb);
               setSelectedTable(newName);
-              await loadTableData({ reloadSchema: true });
               setIsTableEditOpen(false);
               setEditingTableTarget("");
               return;
@@ -2144,18 +2167,36 @@ export function TableEditor() {
               }
             }
 
-            // 5. Execute DDL statements
-            if (statements.length > 0) {
-              const fullDdl = statements.join("\n");
-              await api.executeSqlQuery(selectedDb, fullDdl);
+            // 5. Execute DDL statements one by one. The query endpoint accepts
+            // only one statement per request, so a joined script fails.
+            for (let i = 0; i < statements.length; i++) {
+              try {
+                await api.executeSqlQuery(selectedDb, statements[i]);
+              } catch (err) {
+                const reason =
+                  err instanceof Error ? err.message : String(err);
+                throw new Error(
+                  i > 0
+                    ? `Failed after ${i} of ${statements.length} changes: ${reason}\n\nFailed statement:\n${statements[i]}`
+                    : `Failed to update table: ${reason}\n\nFailed statement:\n${statements[i]}`,
+                );
+              }
             }
 
-            // Refresh table schema
+            // 6. Clear stale schema and refresh the table
+            delete schemaCacheRef.current[`${selectedDb}:${oldName}`];
+            delete schemaCacheRef.current[`${selectedDb}:${newName}`];
+            setAllDbTablesSchema((prev) => {
+              const next = { ...prev };
+              delete next[oldName];
+              delete next[newName];
+              return next;
+            });
             await fetchTables(selectedDb);
-            if (newName !== oldName) {
-              setSelectedTable(newName);
+            setSelectedTable(newName);
+            if (newName === oldName) {
+              await loadTableData({ reloadSchema: true });
             }
-            await loadTableData({ reloadSchema: true });
             setIsTableEditOpen(false);
             setEditingTableTarget("");
           }}

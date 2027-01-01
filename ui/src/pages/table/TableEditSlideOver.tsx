@@ -148,9 +148,18 @@ export function TableEditSlideOver({
   const [deleteFkTarget, setDeleteFkTarget] =
     useState<ForeignKeyInfoApi | null>(null);
 
-  // Sync state when panel opens or table changes
+  // Snapshot the schema props. Reloading the table in the background must not
+  // reset the form while the panel is open.
+  const initialColumnsRef = useRef(initialColumns);
+  initialColumnsRef.current = initialColumns;
+  const initialForeignKeysRef = useRef(initialForeignKeys);
+  initialForeignKeysRef.current = initialForeignKeys;
+
+  // Sync state only when the panel opens for a table or the table changes
   useEffect(() => {
     if (!isOpen) return;
+    const cols = initialColumnsRef.current || [];
+    const fks = initialForeignKeysRef.current || [];
     setName(tableName);
     setDescription("");
     setTableTab("details");
@@ -163,11 +172,11 @@ export function TableEditSlideOver({
     setIsFkSlideOverOpen(false);
     setIsDiscardFkConfirmOpen(false);
     setEditingFkIndex(null);
+    setIsSaving(false);
 
-    const fks = initialForeignKeys || [];
     setFkDrafts(fks);
 
-    if (!tableName && (!initialColumns || initialColumns.length === 0)) {
+    if (!tableName && cols.length === 0) {
       setColDrafts([
         {
           id: `col-id-${Math.random().toString(36).slice(2, 7)}`,
@@ -195,7 +204,7 @@ export function TableEditSlideOver({
         },
       ]);
     } else {
-      const mappedCols: EditableColumnDraft[] = (initialColumns || []).map(
+      const mappedCols: EditableColumnDraft[] = cols.map(
         (c) => {
           const isFk = fks.some((f) => f.column === c.name);
           return {
@@ -216,7 +225,7 @@ export function TableEditSlideOver({
 
       setColDrafts(mappedCols);
     }
-  }, [isOpen, tableName, initialColumns, initialForeignKeys]);
+  }, [isOpen, tableName]);
 
   // Compute if any actual changes have been made
   const hasChanges = useMemo(() => {

@@ -4,7 +4,7 @@
  * Key deps: react, ../../api/client, ../../types
  */
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { api } from "../../api/client";
 import { ColumnInfoApi, ForeignKeyInfoApi } from "../../types";
 import { showAlertDialog } from "../../components/ui/AlertDialog";
@@ -69,6 +69,11 @@ export function useCellEditor({
     rect: { top: number; left: number; width: number; height: number };
   } | null>(null);
 
+  // Keep the latest rows in a ref so quick consecutive edits do not use
+  // stale row data from an older render.
+  const rowsRef = useRef(rows);
+  rowsRef.current = rows;
+
   const handleStartCellEdit = (
     rowIndex: number,
     colName: string,
@@ -107,7 +112,7 @@ export function useCellEditor({
     rawValue: unknown,
   ) => {
     if (!selectedDb || !selectedTable) return;
-    const originalRow = rows[rowIndex];
+    const originalRow = rowsRef.current[rowIndex];
     if (!originalRow) return;
 
     const col = columns.find((c) => c.name === colName);
@@ -147,11 +152,16 @@ export function useCellEditor({
 
     // Optimistically update local rows
     const updatedRow = { ...originalRow, [colName]: newValue };
-    const newRows = [...rows];
-    newRows[rowIndex] = updatedRow;
-    setRows(newRows);
+    rowsRef.current = rowsRef.current.map((row, i) =>
+      i === rowIndex ? { ...row, [colName]: newValue } : row,
+    );
+    setRows((prev) =>
+      prev.map((row, i) =>
+        i === rowIndex ? { ...row, [colName]: newValue } : row,
+      ),
+    );
     if (selectedRowIndex === rowIndex) {
-      setRowEditValues(updatedRow);
+      setRowEditValues((prev) => ({ ...prev, [colName]: newValue }));
     }
 
     try {
@@ -174,12 +184,24 @@ export function useCellEditor({
         [colName]: newValue,
       });
     } catch (err) {
-      // Revert on failure
-      const revertedRows = [...rows];
-      revertedRows[rowIndex] = originalRow;
-      setRows(revertedRows);
+      // Revert only this cell if it still holds the failed value
+      rowsRef.current = rowsRef.current.map((row, i) =>
+        i === rowIndex && row[colName] === newValue
+          ? { ...row, [colName]: originalRow[colName] }
+          : row,
+      );
+      setRows((prev) =>
+        prev.map((row, i) =>
+          i === rowIndex && row[colName] === newValue
+            ? { ...row, [colName]: originalRow[colName] }
+            : row,
+        ),
+      );
       if (selectedRowIndex === rowIndex) {
-        setRowEditValues(originalRow);
+        setRowEditValues((prev) => ({
+          ...prev,
+          [colName]: originalRow[colName],
+        }));
       }
       showAlertDialog(
         err instanceof Error ? err.message : "Failed to update cell",

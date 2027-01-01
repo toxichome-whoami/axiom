@@ -526,7 +526,7 @@ export function TableGridView({
                       >
                         {/* Row Checkbox & Expand Button */}
                         <td
-                          className={`px-3 py-2 text-left select-none sticky left-0 z-10 border-r border-[#1a1a1a] ${
+                          className={`px-3 py-2 text-left select-none sticky left-0 z-20 border-r border-[#1a1a1a] ${
                             isSelected
                               ? "bg-[#121212]"
                               : "bg-[#0a0a0a] group-hover:bg-[#121212]"
