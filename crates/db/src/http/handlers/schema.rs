@@ -69,14 +69,11 @@ const MAX_DATA_TYPE_LEN: usize = 64;
 const MAX_DEFAULT_VALUE_LEN: usize = 128;
 const MAX_CHECK_EXPR_LEN: usize = 512;
 
-/// SECURITY (H-4b): validate `add_column` free-text DDL fragments before they reach
-/// engine string interpolation. Column names are sanitized downstream; these are not.
-fn validate_add_column_payload(
-    payload: &axiom_core::CreateColumnRequest,
-) -> Result<(), AxiomError> {
+/// Validates a SQL type fragment used by column DDL. Only allowlisted type names
+/// with optional numeric arguments are accepted, so the type cannot inject SQL.
+fn validate_data_type(raw: &str) -> Result<(), AxiomError> {
     let bad = |msg: &str| AxiomError::new("BAD_COLUMN_DEF", msg, StatusCode::BAD_REQUEST);
-    // data_type allowlist: base type + optional (N[,M]) / length. No statement chars.
-    let dt = payload.data_type.trim();
+    let dt = raw.trim();
     if dt.is_empty() || dt.len() > MAX_DATA_TYPE_LEN {
         return Err(bad("Invalid data_type"));
     }
@@ -118,10 +115,9 @@ fn validate_add_column_payload(
         .any(|b| dt_up == *b || dt_up.starts_with(&format!("{}(", b)));
     // Allow e.g. VARCHAR(255), DECIMAL(10,2), CHAR(1)
     let paren_ok = if dt.contains('(') {
-        let mut chars = dt.chars();
-        chars.all(|c| {
-            c.is_alphanumeric() || c == '(' || c == ')' || c == ',' || c == ' ' || c == '.'
-        }) && dt.ends_with(')')
+        dt.chars()
+            .all(|c| c.is_alphanumeric() || c == '(' || c == ')' || c == ',' || c == ' ' || c == '.')
+            && dt.ends_with(')')
             && !dt.contains(';')
     } else {
         true
@@ -129,6 +125,16 @@ fn validate_add_column_payload(
     if !base_ok || !paren_ok || dt.contains(';') || dt.contains("--") || dt.contains("/*") {
         return Err(bad("Invalid data_type"));
     }
+    Ok(())
+}
+
+/// SECURITY (H-4b): validate `add_column` free-text DDL fragments before they reach
+/// engine string interpolation. Column names are sanitized downstream; these are not.
+fn validate_add_column_payload(
+    payload: &axiom_core::CreateColumnRequest,
+) -> Result<(), AxiomError> {
+    let bad = |msg: &str| AxiomError::new("BAD_COLUMN_DEF", msg, StatusCode::BAD_REQUEST);
+    validate_data_type(&payload.data_type)?;
     // default_value: literals only (numbers, bools, quoted strings, CURRENT_*).
     if let Some(def) = payload.default_value.as_deref() {
         let d = def.trim();
@@ -343,6 +349,10 @@ pub async fn modify_column(
         ));
     }
 
+    if let Some(ref data_type) = payload.data_type {
+        validate_data_type(data_type)?;
+    }
+
     let req = axiom_core::ModifyColumnRequest {
         name: clean_name.clone(),
         new_name: clean_new_opt.clone(),
@@ -382,4 +392,18 @@ pub async fn modify_column(
         },
         "error": serde_json::Value::Null
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_data_type;
+
+    #[test]
+    fn test_validate_data_type_rejects_sql_injection() {
+        assert!(validate_data_type("VARCHAR(255)").is_ok());
+        assert!(validate_data_type("DECIMAL(10,2)").is_ok());
+        assert!(validate_data_type("TEXT; DROP TABLE users").is_err());
+        assert!(validate_data_type("TEXT -- comment").is_err());
+        assert!(validate_data_type("TEXT[]").is_err());
+    }
 }

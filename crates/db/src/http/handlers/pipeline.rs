@@ -70,7 +70,13 @@ impl QueryExecutionPipeline {
 
         let is_mutation_regex = MUTATION_RE.is_match(sql);
 
-        let cache_enabled = config.cache.enabled && config.cache.query_cache;
+        // Row-Level Security predicates are evaluated per request. Do not serve cached
+        // results for callers with an RLS policy, because a policy change must apply at once.
+        let has_rls_policy = auth
+            .permissions
+            .iter()
+            .any(|p| p.rls_filter.as_deref().is_some_and(|f| !f.trim().is_empty()));
+        let cache_enabled = config.cache.enabled && config.cache.query_cache && !has_rls_policy;
         let cache_ttl = config.cache.query_results_ttl as u64;
 
         // Cache key computed now using BLAKE3 to prevent dynamic heap string formatting,
@@ -98,9 +104,9 @@ impl QueryExecutionPipeline {
         let trimmed_sql = sql.trim();
         let ast_cache_key = format!("{}:{}", dialect_name, trimmed_sql);
 
-        let (is_mutation, formatted_sql, multiple_statements) = if let Some(cached) =
-            AST_CACHE.get(&ast_cache_key)
-        {
+        let cached_entry = AST_CACHE.get(&ast_cache_key).map(|c| c.clone());
+        let mut cached_usable = false;
+        if let Some(ref cached) = cached_entry {
             for (op, tables) in &cached.operations {
                 if tables.is_empty() {
                     PolicyEngine::evaluate(auth, db_name, "*", op)?;
@@ -110,6 +116,22 @@ impl QueryExecutionPipeline {
                     }
                 }
             }
+            // A cached SQL string has no caller-specific RLS predicates. If RLS is now active
+            // for a table in this query, force a fresh parse and rewrite.
+            let touches_rls = cached.operations.iter().any(|(op, tables)| {
+                if tables.is_empty() {
+                    PolicyEngine::get_rls_predicate(auth, db_name, "*", op).is_some()
+                } else {
+                    tables
+                        .iter()
+                        .any(|tbl| PolicyEngine::get_rls_predicate(auth, db_name, tbl, op).is_some())
+                }
+            });
+            cached_usable = !touches_rls;
+        }
+
+        let (is_mutation, formatted_sql, multiple_statements) = if cached_usable {
+            let cached = cached_entry.expect("cached entry checked as usable");
             let cow = cached
                 .formatted_sql
                 .clone()
@@ -274,52 +296,192 @@ impl QueryExecutionPipeline {
             for stmt in &mut statements {
                 match stmt {
                     sqlparser::ast::Statement::Query(query) => {
-                        if let sqlparser::ast::SetExpr::Select(select) = &mut *query.body {
-                            for twj in &select.from {
-                                let tbl = extract_table_name(&twj.relation.to_string());
-                                if let Some(rls_pred) =
-                                    PolicyEngine::get_rls_predicate(auth, db_name, &tbl, "SELECT")
-                                {
-                                    let rls_expr =
-                                        parse_rls_predicate_expr(dialect_name, &tbl, &rls_pred)?;
-                                    merge_and_selection(&mut select.selection, rls_expr);
-                                    rls_rewritten = true;
+                        let mut all_tbls = Vec::new();
+                        collect_tables_from_query(query, &mut all_tbls);
+                        let touches_rls = all_tbls.iter().any(|t| {
+                            PolicyEngine::get_rls_predicate(auth, db_name, t, "SELECT").is_some()
+                        });
+                        if !touches_rls {
+                            continue;
+                        }
+                        let rendered = query.to_string();
+                        let simple = query.with.is_none()
+                            && count_sql_keyword(&rendered, "SELECT") == 1
+                            && match &*query.body {
+                                sqlparser::ast::SetExpr::Select(sel) => {
+                                    sel.from.len() == 1
+                                        && sel.from[0].joins.is_empty()
+                                        && matches!(
+                                            sel.from[0].relation,
+                                            sqlparser::ast::TableFactor::Table { .. }
+                                        )
+                                        && all_tbls.len() == 1
                                 }
+                                _ => false,
+                            };
+                        if !simple {
+                            return Err(AxiomError::new(
+                                "AUTH_FORBIDDEN",
+                                "Row-level security does not allow joins, subqueries, CTEs, or multiple tables in one query",
+                                StatusCode::FORBIDDEN,
+                            ));
+                        }
+                        let tbl = match &*query.body {
+                            sqlparser::ast::SetExpr::Select(sel) => {
+                                table_factor_name(&sel.from[0].relation)
+                            }
+                            _ => None,
+                        }
+                        .ok_or_else(|| {
+                            AxiomError::new(
+                                "AUTH_FORBIDDEN",
+                                "Row-level security requires a simple table query",
+                                StatusCode::FORBIDDEN,
+                            )
+                        })?;
+                        if let Some(rls_pred) =
+                            PolicyEngine::get_rls_predicate(auth, db_name, &tbl, "SELECT")
+                        {
+                            if let sqlparser::ast::SetExpr::Select(select) = &mut *query.body {
+                                let rls_expr =
+                                    parse_rls_predicate_expr(dialect_name, &tbl, &rls_pred)?;
+                                merge_and_selection(&mut select.selection, rls_expr);
+                                rls_rewritten = true;
+                            }
+                        }
+                    }
+                    sqlparser::ast::Statement::Insert(insert) => {
+                        let target = extract_table_name(&insert.table.to_string());
+                        if PolicyEngine::get_rls_predicate(auth, db_name, &target, "INSERT").is_some() {
+                            return Err(AxiomError::new(
+                                "AUTH_FORBIDDEN",
+                                "Row-level security does not allow INSERT on this table",
+                                StatusCode::FORBIDDEN,
+                            ));
+                        }
+                        if let Some(source) = &insert.source {
+                            let mut source_tbls = Vec::new();
+                            collect_tables_from_query(source, &mut source_tbls);
+                            if source_tbls.iter().any(|t| {
+                                PolicyEngine::get_rls_predicate(auth, db_name, t, "SELECT").is_some()
+                            }) {
+                                return Err(AxiomError::new(
+                                    "AUTH_FORBIDDEN",
+                                    "Row-level security does not allow INSERT from a protected table",
+                                    StatusCode::FORBIDDEN,
+                                ));
                             }
                         }
                     }
                     sqlparser::ast::Statement::Update(update) => {
-                        let tbl = extract_table_name(&update.table.to_string());
+                        let mut all_tbls = Vec::new();
+                        collect_tables_from_table_with_joins(&update.table, &mut all_tbls);
+                        if let Some(selection) = &update.selection {
+                            collect_tables_from_expr(selection, &mut all_tbls);
+                        }
+                        let touches_rls = all_tbls.iter().any(|t| {
+                            PolicyEngine::get_rls_predicate(auth, db_name, t, "UPDATE").is_some()
+                                || PolicyEngine::get_rls_predicate(auth, db_name, t, "SELECT")
+                                    .is_some()
+                        });
+                        if !touches_rls {
+                            continue;
+                        }
+                        let rendered = update.to_string();
+                        let simple = update.table.joins.is_empty()
+                            && matches!(
+                                update.table.relation,
+                                sqlparser::ast::TableFactor::Table { .. }
+                            )
+                            && all_tbls.len() == 1
+                            && count_sql_keyword(&rendered, "SELECT") == 0;
+                        if !simple {
+                            return Err(AxiomError::new(
+                                "AUTH_FORBIDDEN",
+                                "Row-level security does not allow joins, subqueries, CTEs, or multiple tables in one query",
+                                StatusCode::FORBIDDEN,
+                            ));
+                        }
+                        let tbl = table_factor_name(&update.table.relation).ok_or_else(|| {
+                            AxiomError::new(
+                                "AUTH_FORBIDDEN",
+                                "Row-level security requires a simple table query",
+                                StatusCode::FORBIDDEN,
+                            )
+                        })?;
                         if let Some(rls_pred) =
                             PolicyEngine::get_rls_predicate(auth, db_name, &tbl, "UPDATE")
                         {
-                            let rls_expr = parse_rls_predicate_expr(dialect_name, &tbl, &rls_pred)?;
+                            let rls_expr =
+                                parse_rls_predicate_expr(dialect_name, &tbl, &rls_pred)?;
                             merge_and_selection(&mut update.selection, rls_expr);
                             rls_rewritten = true;
                         }
                     }
                     sqlparser::ast::Statement::Delete(delete) => {
-                        let mut tbls = Vec::new();
+                        let mut all_tbls = Vec::new();
                         if let sqlparser::ast::FromTable::WithFromKeyword(from_tables) =
                             &delete.from
                         {
                             for twj in from_tables {
-                                collect_tables_from_table_with_joins(twj, &mut tbls);
+                                collect_tables_from_table_with_joins(twj, &mut all_tbls);
                             }
                         } else {
                             for name in &delete.tables {
-                                tbls.push(extract_table_name(&name.to_string()));
+                                all_tbls.push(extract_table_name(&name.to_string()));
                             }
                         }
-                        for tbl in &tbls {
-                            if let Some(rls_pred) =
-                                PolicyEngine::get_rls_predicate(auth, db_name, tbl, "DELETE")
-                            {
-                                let rls_expr =
-                                    parse_rls_predicate_expr(dialect_name, tbl, &rls_pred)?;
-                                merge_and_selection(&mut delete.selection, rls_expr);
-                                rls_rewritten = true;
+                        if let Some(selection) = &delete.selection {
+                            collect_tables_from_expr(selection, &mut all_tbls);
+                        }
+                        let touches_rls = all_tbls.iter().any(|t| {
+                            PolicyEngine::get_rls_predicate(auth, db_name, t, "DELETE").is_some()
+                                || PolicyEngine::get_rls_predicate(auth, db_name, t, "SELECT")
+                                    .is_some()
+                        });
+                        if !touches_rls {
+                            continue;
+                        }
+                        let rendered = delete.to_string();
+                        let simple = match &delete.from {
+                            sqlparser::ast::FromTable::WithFromKeyword(from_tables) => {
+                                from_tables.len() == 1
+                                    && from_tables[0].joins.is_empty()
+                                    && matches!(
+                                        from_tables[0].relation,
+                                        sqlparser::ast::TableFactor::Table { .. }
+                                    )
+                                    && all_tbls.len() == 1
                             }
+                            _ => false,
+                        } && count_sql_keyword(&rendered, "SELECT") == 0;
+                        if !simple {
+                            return Err(AxiomError::new(
+                                "AUTH_FORBIDDEN",
+                                "Row-level security does not allow joins, subqueries, CTEs, or multiple tables in one query",
+                                StatusCode::FORBIDDEN,
+                            ));
+                        }
+                        let tbl = match &delete.from {
+                            sqlparser::ast::FromTable::WithFromKeyword(from_tables) => {
+                                table_factor_name(&from_tables[0].relation)
+                            }
+                            _ => None,
+                        }
+                        .ok_or_else(|| {
+                            AxiomError::new(
+                                "AUTH_FORBIDDEN",
+                                "Row-level security requires a simple table query",
+                                StatusCode::FORBIDDEN,
+                            )
+                        })?;
+                        if let Some(rls_pred) =
+                            PolicyEngine::get_rls_predicate(auth, db_name, &tbl, "DELETE")
+                        {
+                            let rls_expr =
+                                parse_rls_predicate_expr(dialect_name, &tbl, &rls_pred)?;
+                            merge_and_selection(&mut delete.selection, rls_expr);
+                            rls_rewritten = true;
                         }
                     }
                     _ => {}

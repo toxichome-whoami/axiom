@@ -185,7 +185,8 @@ async fn execute_query(
     }
 
     // SECURITY (H-4d): compute cryptographic payload fingerprint to bind Idempotency-Key
-    // strictly to the database, SQL text, and bound parameters.
+    // strictly to the database, SQL text, bound parameters, and caller permissions.
+    // A permission or RLS change must not replay an old cached response.
     let payload_fingerprint = {
         let mut hasher = blake3::Hasher::new();
         hasher.update(db_name.as_bytes());
@@ -193,8 +194,20 @@ async fn execute_query(
         if let Ok(p_str) = serde_json::to_string(&params_array) {
             hasher.update(p_str.as_bytes());
         }
+        if let Ok(perm_str) = serde_json::to_string(&auth.permissions) {
+            hasher.update(perm_str.as_bytes());
+        }
+        if let Ok(mode_str) = serde_json::to_string(&auth.mode) {
+            hasher.update(mode_str.as_bytes());
+        }
+        if let Ok(scope_str) = serde_json::to_string(&auth.db_scope) {
+            hasher.update(scope_str.as_bytes());
+        }
         hasher.finalize().to_hex().to_string()
     };
+
+    // Authorize database access before looking up any cached idempotent response.
+    let db_cfg = get_db_config(&db_name, &auth).await?;
 
     let idempotency_key = headers
         .get("Idempotency-Key")
@@ -241,8 +254,6 @@ async fn execute_query(
             }
         }
     }
-    let db_cfg = get_db_config(&db_name, &auth).await?;
-
     let timeout_duration =
         std::time::Duration::from_secs(payload.timeout.unwrap_or(30).clamp(1, 300) as u64);
     let (_arc_result, json_bytes) = match tokio::time::timeout(

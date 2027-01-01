@@ -521,6 +521,7 @@ pub async fn fetch_row_by_id(
     axum::extract::Extension(auth): axum::extract::Extension<AuthContext>,
 ) -> Result<axum::response::Response, AxiomError> {
     PolicyEngine::evaluate(&auth, &db_name, &table_name, "SELECT")?;
+    let _db_cfg = get_db_config(&db_name, &auth).await?;
 
     let engine = DatabasePoolManager::get_engine(&db_name)
         .await
@@ -606,7 +607,11 @@ pub async fn fetch_row_by_id(
     };
 
     let config = axiom_core::ConfigManager::get();
-    let cache_enabled = config.cache.enabled && config.cache.query_cache;
+    let has_rls_policy = auth
+        .permissions
+        .iter()
+        .any(|p| p.rls_filter.as_deref().is_some_and(|f| !f.trim().is_empty()));
+    let cache_enabled = config.cache.enabled && config.cache.query_cache && !has_rls_policy;
     let cache_key = if cache_enabled {
         Some(format!(
             "qc:{}:{}:id:{}:{}",
@@ -711,6 +716,7 @@ pub async fn update_row_by_id(
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<axum::Json<Value>, AxiomError> {
     PolicyEngine::evaluate(&auth, &db_name, &table_name, "UPDATE")?;
+    let _db_cfg = get_db_config(&db_name, &auth).await?;
 
     let engine = DatabasePoolManager::get_engine(&db_name)
         .await
@@ -794,6 +800,7 @@ pub async fn delete_row_by_id(
     axum::extract::Extension(auth): axum::extract::Extension<AuthContext>,
 ) -> Result<axum::Json<Value>, AxiomError> {
     PolicyEngine::evaluate(&auth, &db_name, &table_name, "DELETE")?;
+    let _db_cfg = get_db_config(&db_name, &auth).await?;
 
     let engine = DatabasePoolManager::get_engine(&db_name)
         .await

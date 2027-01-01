@@ -177,6 +177,37 @@ pub(super) fn extract_table_name(raw: &str) -> String {
     }
 }
 
+/// Returns the table name for a plain table factor, ignoring any alias.
+pub(super) fn table_factor_name(factor: &sqlparser::ast::TableFactor) -> Option<String> {
+    match factor {
+        sqlparser::ast::TableFactor::Table { name, .. } => {
+            Some(extract_table_name(&name.to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// Counts whole-word occurrences of a SQL keyword in a rendered statement.
+/// Used to fail closed when an RLS-protected statement contains nested SELECTs.
+pub(super) fn count_sql_keyword(sql: &str, keyword: &str) -> usize {
+    let upper = sql.to_ascii_uppercase();
+    let needle = keyword.to_ascii_uppercase();
+    let bytes = upper.as_bytes();
+    let mut count = 0usize;
+    let mut start = 0usize;
+    while let Some(pos) = upper[start..].find(&needle) {
+        let idx = start + pos;
+        let end = idx + needle.len();
+        let before_ok = idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        let after_ok = end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if before_ok && after_ok {
+            count += 1;
+        }
+        start = end.max(idx + 1);
+    }
+    count
+}
+
 pub(super) fn collect_tables_from_factor(factor: &sqlparser::ast::TableFactor, tables: &mut Vec<String>) {
     match factor {
         sqlparser::ast::TableFactor::Table { name, .. } => {
@@ -958,6 +989,36 @@ mod tests {
             assert_eq!(tables, vec!["audit_log", "orders", "permissions", "users"]);
         } else {
             panic!("Expected query");
+        }
+    }
+
+    #[test]
+    fn test_rls_keyword_and_alias_helpers() {
+        assert_eq!(super::count_sql_keyword("SELECT * FROM orders", "SELECT"), 1);
+        assert_eq!(
+            super::count_sql_keyword("SELECT * FROM (SELECT id FROM orders) x", "SELECT"),
+            2
+        );
+        assert_eq!(
+            super::count_sql_keyword("UPDATE orders SET a = 1", "SELECT"),
+            0
+        );
+        let stmts = sqlparser::parser::Parser::parse_sql(
+            &sqlparser::dialect::PostgreSqlDialect {},
+            "SELECT * FROM public.orders AS o",
+        )
+        .unwrap();
+        if let sqlparser::ast::Statement::Query(q) = &stmts[0] {
+            if let sqlparser::ast::SetExpr::Select(sel) = &*q.body {
+                assert_eq!(
+                    super::table_factor_name(&sel.from[0].relation).as_deref(),
+                    Some("orders")
+                );
+            } else {
+                panic!("expected select");
+            }
+        } else {
+            panic!("expected query");
         }
     }
 
