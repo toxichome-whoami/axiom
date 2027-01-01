@@ -940,7 +940,7 @@ async fn test_versioning_quota_and_namespace_delete_cleanup() {
         .unwrap();
 
     let v1 = engine
-        .put(ns, "doc.bin", None, &vec![1u8; 20])
+        .put(ns, "doc.bin", None, &[1u8; 20])
         .await
         .unwrap();
     let info = engine.get_namespace(ns).unwrap().unwrap();
@@ -948,7 +948,7 @@ async fn test_versioning_quota_and_namespace_delete_cleanup() {
 
     // The archived copy still counts toward quota after an overwrite.
     let err = engine
-        .put(ns, "doc.bin", None, &vec![2u8; 20])
+        .put(ns, "doc.bin", None, &[2u8; 20])
         .await
         .unwrap_err();
     assert!(matches!(err, BlobError::QuotaExceeded { .. }));
@@ -957,7 +957,7 @@ async fn test_versioning_quota_and_namespace_delete_cleanup() {
         .update_namespace(ns, None, Some(Some(50)), None, None, None)
         .unwrap();
     let v2 = engine
-        .put(ns, "doc.bin", None, &vec![2u8; 20])
+        .put(ns, "doc.bin", None, &[2u8; 20])
         .await
         .unwrap();
     let info = engine.get_namespace(ns).unwrap().unwrap();
@@ -996,11 +996,11 @@ async fn test_purge_all_versions_keeps_current() {
         .update_namespace(ns, None, None, None, None, Some(true))
         .unwrap();
     let v1 = engine
-        .put(ns, "doc.bin", None, &vec![3u8; 20])
+        .put(ns, "doc.bin", None, &[3u8; 20])
         .await
         .unwrap();
     let v2 = engine
-        .put(ns, "doc.bin", None, &vec![4u8; 20])
+        .put(ns, "doc.bin", None, &[4u8; 20])
         .await
         .unwrap();
 
