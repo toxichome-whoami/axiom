@@ -10,9 +10,6 @@ description = "Axiom CLI commands, client, and argument parser library"
 name = "axiom_cli"
 path = "src/lib.rs"
 
-[[bin]]
-name = "axiom-version"
-path = "src/bin/version.rs"
 
 [dependencies]
 axiom-core = { workspace = true }

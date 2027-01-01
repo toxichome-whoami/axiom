@@ -12,11 +12,14 @@ members = [
     "crates/admin",
     "crates/mcp",
     "crates/ui",
+    "crates/frontend_assets",
     "crates/api",
     "crates/cli",
+    "crates/backend_dll",
     "crates/server",
     "tests",
     "benches",
+    "xtask",
 ]
 default-members = ["crates/server"]
 resolver = "2"
@@ -84,6 +87,7 @@ blake3 = "1.5"
 argon2 = "0.5"
 clap = { version = "4.5", features = ["derive", "color"] }
 rpassword = "7.3"
+libloading = "0.8"
 socket2 = "0.5"
 tempfile = "3.10"
 

@@ -1,0 +1,24 @@
+[package]
+name = "axiom-backend"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Axiom gateway server runtime loaded at runtime by the launcher binary"
+
+[lib]
+name = "axiom_backend"
+crate-type = ["cdylib"]
+
+[dependencies]
+axiom-core = { workspace = true }
+axiom-metadata = { workspace = true }
+axiom-api = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+socket2 = { workspace = true }
+rustls = { workspace = true }
+
+[target.'cfg(not(all(windows, target_env = "gnu")))'.dependencies]
+mimalloc = { workspace = true }

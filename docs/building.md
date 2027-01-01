@@ -26,7 +26,7 @@
 
 ## 1. Overview
 
-Axiom is engineered as a 100% pure Rust workspace with embedded TypeScript Web UI assets. It builds directly with standard `cargo` across Windows, Linux, and macOS without requiring auxiliary compiler wrappers or external build systems.
+Axiom is engineered as a 100% pure Rust workspace with a TypeScript Web UI. The build produces three artifacts that load at runtime: the launcher binary `axiom`, the backend library `axiom_backend`, and the frontend asset library `axiom_frontend`. The `xtask` crate builds all three across Windows, Linux, and macOS.
 
 High-performance native components (such as SQLite / LibSQL, mimalloc memory allocator, and cryptographic primitives) compile seamlessly using standard native toolchains:
 
@@ -50,17 +50,14 @@ High-performance native components (such as SQLite / LibSQL, mimalloc memory all
 git clone https://github.com/toxichome-whoami/axiom.git
 cd axiom
 
-# 2. Build the embedded Admin Web UI bundle
-npm --prefix ui run build
-
-# 3. Compile optimized release binary via Cargo
-cargo build --release
+# 2. Build the Web UI, both libraries, and the launcher
+cargo xtask build all --release
 ```
 
-The compiled binary will be placed at:
+The compiled artifacts will be placed together at:
 
-- **Windows**: `target/release/axiom.exe`
-- **Linux / macOS**: `target/release/axiom`
+- **Windows**: `target/release/axiom.exe`, `axiom_backend.dll`, `axiom_frontend.dll`
+- **Linux / macOS**: `target/release/axiom`, `libaxiom_backend.*`, `libaxiom_frontend.*`
 
 Verify the output:
 
@@ -69,7 +66,7 @@ Verify the output:
 ```
 
 > [!NOTE]
-> If you are not modifying the Admin Web UI, step 2 can be skipped after the initial build, as assets in `ui/dist/` are embedded directly into the Rust binary via `rust-embed`.
+> The launcher binary needs `axiom_backend` next to it (or set `AXIOM_BACKEND_LIB`). The backend needs `axiom_frontend` next to it (or set `AXIOM_FRONTEND_LIB`). In development, the frontend loader can also fall back to `ui/dist/`.
 
 ## 4. Standard Development Commands
 
@@ -77,8 +74,9 @@ Axiom uses standard Cargo workspace commands:
 
 | Command                                | Purpose                                                          |
 | -------------------------------------- | ---------------------------------------------------------------- |
-| **`cargo build --release`**            | Compile fully optimized standalone release binary                |
-| **`cargo build`**                      | Fast unoptimized debug build in `target/debug/`                  |
+| **`cargo xtask build all --release`**  | Build UI, frontend library, backend library, and launcher         |
+| **`cargo xtask build all`**            | Fast unoptimized debug build in `target/debug/`                  |
+| **`cargo xtask build server`**         | Build only the launcher binary                                    |
 | **`cargo check --workspace`**          | Sub-second workspace type check and syntax verification          |
 | **`cargo clippy --workspace`**         | Workspace-wide linting and safety checks                         |
 | **`cargo test --workspace`**           | Run full workspace test suite (all crates and integration tests) |
@@ -88,31 +86,31 @@ Axiom uses standard Cargo workspace commands:
 
 ## 5. Version Automation Tool
 
-Axiom includes a native Rust version automation tool (`axiom-version`) that synchronizes SemVer across all 11 workspace manifests and documentation files:
+Axiom uses the `xtask` crate to synchronize SemVer across all workspace manifests and documentation files:
 
 ```bash
 # Inspect current version from Cargo.toml
-cargo run -p axiom-cli --bin axiom-version -- get
+cargo xtask version get
 
 # Preview next patch bump without writing to disk
-cargo run -p axiom-cli --bin axiom-version -- bump patch --dry-run
+cargo xtask version bump patch --dry-run
 
-# Increment patch version (e.g. 0.1.31 -> 0.1.31) and sync Cargo.lock
-cargo run -p axiom-cli --bin axiom-version -- bump patch
+# Increment patch version and sync Cargo.lock
+cargo xtask version bump patch
 
 # Increment minor or major version
-cargo run -p axiom-cli --bin axiom-version -- bump minor
-cargo run -p axiom-cli --bin axiom-version -- bump major
+cargo xtask version bump minor
+cargo xtask version bump major
 
 # Set explicit version
-cargo run -p axiom-cli --bin axiom-version -- set 0.2.0
+cargo xtask version set 0.2.0
 ```
 
-The version tool is an isolated developer binary and is intentionally excluded from the production gateway release binary (`axiom`) to eliminate developer tool bloat in production environments.
+The `xtask` crate is a workspace member and is not part of the production release artifacts.
 
 ## 6. Release Optimization & Binary Footprint
 
-Axiom enforces aggressive release profile settings in the root `Cargo.toml` to produce a minimal, self-contained single binary:
+Axiom enforces aggressive release profile settings in the root `Cargo.toml` to produce minimal release artifacts:
 
 ```toml
 [profile.release]
@@ -123,19 +121,15 @@ panic = "abort"        # Drops unwinding tables and landing pads
 strip = true           # Strips symbols, debug info, and symbol tables
 ```
 
-### Binary Metrics
+### Release Artifacts
 
-| Component                 | Unstripped Size | Stripped Release (`cargo build --release`) | Idle RAM Footprint |
-| ------------------------- | --------------- | ------------------------------------------ | ------------------ |
-| **`axiom.exe` / `axiom`** | ~45 MB          | **< 15 MB**                                | **~18 MB RSS**     |
+| Artifact | Crate | Role |
+| -------- | ----- | ---- |
+| **`axiom` / `axiom.exe`** | `crates/server` | Launcher and CLI management utility |
+| **`axiom_backend`** | `crates/backend_dll` | Gateway runtime: REST and Admin APIs, database access, BLAKE3 blob engine, caches |
+| **`axiom_frontend`** | `crates/frontend_assets` | Embedded Web UI dashboard bundle (Vite single-page app) |
 
-The resulting executable includes:
-
-- Embedded REST and Admin APIs
-- Embedded Web UI dashboard (Vite single-page app)
-- Content-addressed BLAKE3 blob engine (Fjall LSM)
-- High-concurrency SQL query engine and AST transpiler
-- In-memory / hybrid query and response caches
+Keep all three artifacts in the same directory. The launcher loads `axiom_backend`, and the backend loads `axiom_frontend` at runtime.
 
 ## 7. Directory Lifecycle & Clean-Up
 
@@ -151,5 +145,6 @@ Axiom keeps generated build artifacts cleanly partitioned:
 | Problem                                 | Cause                                                  | Solution                                                                                  |
 | --------------------------------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
 | **`C compiler not found` during build** | System lacks a standard C/C++ compiler for native deps | Install Visual Studio Build Tools (Windows), `build-essential` (Linux), or Xcode (macOS). |
-| **Web UI returns 404 or blank page**    | Admin Web UI assets were not compiled before packaging | Run `npm --prefix ui run build` and re-compile the binary.                                |
+| **Web UI returns 404 or blank page**    | Frontend library is missing or stale              | Run `cargo xtask build all` and keep `axiom_frontend` next to the binary.               |
+| **`Failed to locate axiom_backend`**    | Backend library is missing next to `axiom`        | Build with `cargo xtask build all` or set `AXIOM_BACKEND_LIB`.                          |
 | **Linker error during release build**   | Outdated Rust toolchain or missing system C runtime    | Ensure Rust is updated (`rustup update stable`).                                          |

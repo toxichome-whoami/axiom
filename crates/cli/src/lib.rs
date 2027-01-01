@@ -17,4 +17,3 @@ pub use cli::args::{
 };
 pub use cli::run;
 pub use client::AdminClient;
-pub use commands::*;

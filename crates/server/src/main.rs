@@ -1,17 +1,80 @@
 /*
- * Axiom Unified Binary — Combined CLI management utility and embedded API gateway server.
+ * Axiom Unified Binary — Launcher and CLI management utility.
  * Owned by: crates/server
- * Key deps: tokio, mimalloc, axiom-core, axiom-metadata, axiom-api, clap, rustls
- * Invariants: Single binary dispatches to CLI subcommands if specified, or launches the full
- *             server daemon and embedded Web UI if run without subcommands or with `server`.
- * Last structural change: Unified single-binary out-of-the-box architecture (Phase 8 -> v4.0).
+ * Key deps: tokio, libloading, axiom-core, axiom-cli, rustls
+ * Invariants: Handles CLI commands in-process. When no CLI command (or `server`) is given,
+ *             it loads the backend library (axiom_backend) and calls `axiom_backend_run`.
+ *             The Web UI is served by axiom-frontend, loaded dynamically by the API.
  */
 
-pub mod runner;
+type BackendRunFn = unsafe extern "C" fn() -> i32;
 
-#[cfg(not(all(windows, target_env = "gnu")))]
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+fn platform_backend_lib_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "axiom_backend.dll"
+    } else if cfg!(target_os = "macos") {
+        "libaxiom_backend.dylib"
+    } else {
+        "libaxiom_backend.so"
+    }
+}
+
+fn find_backend_lib() -> Option<std::path::PathBuf> {
+    if let Ok(explicit) = std::env::var("AXIOM_BACKEND_LIB") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let p = std::path::PathBuf::from(trimmed);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    let lib_name = platform_backend_lib_name();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join(lib_name);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    let cwd = std::path::PathBuf::from(lib_name);
+    if cwd.exists() {
+        return Some(cwd);
+    }
+    None
+}
+
+fn run_backend() {
+    let Some(lib_path) = find_backend_lib() else {
+        eprintln!(
+            "Failed to locate {} next to the executable or via AXIOM_BACKEND_LIB",
+            platform_backend_lib_name()
+        );
+        std::process::exit(1);
+    };
+
+    unsafe {
+        let lib = match libloading::Library::new(&lib_path) {
+            Ok(lib) => lib,
+            Err(err) => {
+                eprintln!("Failed to load {}: {err}", lib_path.display());
+                std::process::exit(1);
+            }
+        };
+        let run: libloading::Symbol<BackendRunFn> = match lib.get(b"axiom_backend_run\0") {
+            Ok(sym) => sym,
+            Err(err) => {
+                eprintln!("Missing axiom_backend_run in {}: {err}", lib_path.display());
+                std::process::exit(1);
+            }
+        };
+        let code = run();
+        if code != 0 {
+            std::process::exit(code);
+        }
+    }
+}
 
 /// Checks if CLI arguments request the application version.
 fn handle_version_flag(args: &[String]) -> bool {
@@ -66,19 +129,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         builder.max_blocking_threads(32);
         builder.build()?
     };
-    rt.block_on(async {
-        match axiom_cli::run().await {
-            Ok(false) => {
-                runner::run_server().await?;
-            }
-            Ok(true) => {}
-            Err(e) => {
-                eprintln!("Error: {}", e);
-                std::process::exit(1);
-            }
+
+    let cli_result = rt.block_on(axiom_cli::run());
+    drop(rt);
+
+    match cli_result {
+        Ok(false) => run_backend(),
+        Ok(true) => {}
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
         }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 // ─── Tests ─────────────────────────────────────────────────────────────────

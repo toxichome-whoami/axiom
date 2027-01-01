@@ -3,8 +3,6 @@
  * Owned by: crates/cli
  */
 
-pub mod version;
-
 pub(crate) mod blob;
 pub(crate) mod cache;
 pub(crate) mod cluster;

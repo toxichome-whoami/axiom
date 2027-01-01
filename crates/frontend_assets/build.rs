@@ -1,6 +1,6 @@
 /*
  * Cargo build script compiling Vite frontend into ui/dist before rust-embed packaging.
- * Owned by: crates/api
+ * Owned by: crates/frontend_assets
  * Key deps: std::process::Command, std::fs
  * Invariants: If npm is available and UI sources changed, rebuilds Vite bundle; otherwise falls back to existing ui/dist.
  * Last structural change: Workspace modularization (Phase 8 -> v4.0).

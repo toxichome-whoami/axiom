@@ -5,14 +5,14 @@
  * Invariants: Unknown paths fall back to index.html for client-side routing.
  */
 
+use crate::assets::get_asset;
+use crate::mime::get_mime;
+use crate::UI_CSP;
 use axum::{
     body::Body,
     http::{header, HeaderValue, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
-use crate::assets::Assets;
-use crate::mime::get_mime;
-use crate::UI_CSP;
 
 pub async fn index_handler() -> impl IntoResponse {
     serve_asset("index.html")
@@ -29,7 +29,7 @@ pub async fn static_handler(uri: Uri) -> impl IntoResponse {
     }
 
     // 1. Try exact asset path (e.g. assets/style.css, favicon.ico)
-    if let Some(content) = Assets::get(path) {
+    if let Some(content) = get_asset(path) {
         let mime = get_mime(path);
         let cache_control = if path.starts_with("assets/") {
             "public, max-age=31536000, immutable"
@@ -53,7 +53,7 @@ pub async fn static_handler(uri: Uri) -> impl IntoResponse {
     // 2. Try nested index.html (e.g. databases/index.html)
     let clean_path = path.trim_end_matches('/');
     let index_subpath = format!("{clean_path}/index.html");
-    if let Some(content) = Assets::get(&index_subpath) {
+    if let Some(content) = get_asset(&index_subpath) {
         return Response::builder()
             .header(
                 header::CONTENT_TYPE,
@@ -70,7 +70,7 @@ pub async fn static_handler(uri: Uri) -> impl IntoResponse {
 
     // 3. Try clean URL .html file (e.g. databases.html)
     let html_subpath = format!("{clean_path}.html");
-    if let Some(content) = Assets::get(&html_subpath) {
+    if let Some(content) = get_asset(&html_subpath) {
         return Response::builder()
             .header(
                 header::CONTENT_TYPE,
@@ -90,7 +90,7 @@ pub async fn static_handler(uri: Uri) -> impl IntoResponse {
 }
 
 pub fn serve_asset(path: &str) -> Response {
-    match Assets::get(path) {
+    match get_asset(path) {
         Some(content) => {
             let mime = get_mime(path);
             let cache_control = if path.starts_with("assets/") {

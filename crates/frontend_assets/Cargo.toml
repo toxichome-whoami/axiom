@@ -1,0 +1,14 @@
+[package]
+name = "axiom-frontend"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Embedded Web UI asset library loaded at runtime by Axiom"
+
+[lib]
+name = "axiom_frontend"
+crate-type = ["cdylib"]
+
+[dependencies]
+rust-embed = { workspace = true }

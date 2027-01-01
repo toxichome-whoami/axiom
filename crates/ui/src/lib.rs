@@ -1,7 +1,7 @@
 /*
  * Web UI asset serving layer embedding the Vite+TS+Tailwind SPA bundle.
  * Owned by: crates/ui
- * Key deps: axum, rust-embed
+ * Key deps: axum, libloading
  * Invariants: Serves single-page application bundle with index.html fallback for client-side routing.
  * Last structural change: Split assets, handlers, router, and MIME helpers into modules.
  */

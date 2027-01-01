@@ -77,12 +77,16 @@ jobs:
             target: x86_64-unknown-linux-gnu
             platform: linux_amd64
             bin: axiom
+            backend_lib: libaxiom_backend.so
+            frontend_lib: libaxiom_frontend.so
             archive: tar.gz
 
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             platform: linux_arm64
             bin: axiom
+            backend_lib: libaxiom_backend.so
+            frontend_lib: libaxiom_frontend.so
             archive: tar.gz
 
           # macOS Intel (cross-compiled from the Apple Silicon runner)
@@ -90,6 +94,8 @@ jobs:
             target: x86_64-apple-darwin
             platform: darwin_amd64
             bin: axiom
+            backend_lib: libaxiom_backend.dylib
+            frontend_lib: libaxiom_frontend.dylib
             archive: tar.gz
 
           # macOS Apple Silicon
@@ -97,18 +103,24 @@ jobs:
             target: aarch64-apple-darwin
             platform: darwin_arm64
             bin: axiom
+            backend_lib: libaxiom_backend.dylib
+            frontend_lib: libaxiom_frontend.dylib
             archive: tar.gz
 
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             platform: windows_amd64
             bin: axiom.exe
+            backend_lib: axiom_backend.dll
+            frontend_lib: axiom_frontend.dll
             archive: zip
 
           - os: windows-latest
             target: aarch64-pc-windows-msvc
             platform: windows_arm64
             bin: axiom.exe
+            backend_lib: axiom_backend.dll
+            frontend_lib: axiom_frontend.dll
             archive: zip
 
     steps:
@@ -151,14 +163,14 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      # -p axiom: target only the production binary crate, avoiding non-target tests/benchmarks during cross-compilation.
-      - name: Build release binary (Linux glibc 2.28)
+      # Target only the production crates, avoiding non-target tests/benchmarks during cross-compilation.
+      - name: Build release artifacts (Linux glibc 2.28)
         if: runner.os == 'Linux'
-        run: cargo zigbuild --release -p axiom --target ${{ matrix.target }}.2.28
+        run: cargo zigbuild --release -p axiom-frontend -p axiom-backend -p axiom --target ${{ matrix.target }}.2.28
 
-      - name: Build release binary
+      - name: Build release artifacts
         if: runner.os != 'Linux'
-        run: cargo build --release -p axiom --target ${{ matrix.target }}
+        run: cargo build --release -p axiom-frontend -p axiom-backend -p axiom --target ${{ matrix.target }}
 
       # One packaging step for every OS (Git Bash is available on Windows runners).
       - name: Package
@@ -168,6 +180,8 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
           TARGET: ${{ matrix.target }}
           BIN: ${{ matrix.bin }}
+          BACKEND_LIB: ${{ matrix.backend_lib }}
+          FRONTEND_LIB: ${{ matrix.frontend_lib }}
           ARCHIVE: ${{ matrix.archive }}
         run: |
           set -euo pipefail
@@ -175,6 +189,8 @@ jobs:
 
           mkdir -p "staging/${PKG}"
           cp "target/${TARGET}/release/${BIN}" "staging/${PKG}/"
+          cp "target/${TARGET}/release/${BACKEND_LIB}" "staging/${PKG}/"
+          cp "target/${TARGET}/release/${FRONTEND_LIB}" "staging/${PKG}/"
           for f in README.md LICENSE; do
             [ -f "$f" ] && cp "$f" "staging/${PKG}/"
           done

@@ -4,20 +4,11 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Axiom unified single-binary API gateway daemon and CLI management utility"
+description = "Axiom launcher binary and CLI management utility"
 
 [dependencies]
 axiom-core = { workspace = true }
-axiom-metadata = { workspace = true }
-axiom-cache = { workspace = true }
-axiom-db = { workspace = true }
-axiom-api = { workspace = true }
 axiom-cli = { workspace = true }
+libloading = { workspace = true }
 tokio = { workspace = true }
-tracing = { workspace = true }
-axum = { workspace = true }
-socket2 = { workspace = true }
 rustls = { workspace = true }
-
-[target.'cfg(not(all(windows, target_env = "gnu")))'.dependencies]
-mimalloc = { workspace = true }
